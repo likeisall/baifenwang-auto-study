@@ -37,6 +37,15 @@ import {
   evaluateNodeLimitOnProgress,
   evaluateNodeLimitOnVideoEnded,
 } from '../utils/study-limit.js';
+import {
+  startRemoteMonitor,
+  stopRemoteMonitor,
+  updateMonitorSnapshot,
+  notifyLimitReached,
+  notifyVideoStuck,
+  notifyLessonCompleted,
+  checkVideoStall,
+} from '../utils/remote-monitor.js';
 
 // ---------------------------------------------------------------------------
 // DOM Selectors
@@ -180,6 +189,7 @@ function pushStudyLimitUI(videoProgress = null) {
     },
   );
   updateStudyLimitUI(snapshot);
+  updateMonitorSnapshot({ limitSnapshot: snapshot });
 }
 
 function stopLimitTimer() {
@@ -251,6 +261,7 @@ function handleLimitReached(reasonText) {
   appendLog(`🎯 ${reasonText}，已暂停视频并关闭自动刷课与人脸验证`);
   setStatus(false, `已达目标 — ${reasonText}`);
   pushStudyLimitUI();
+  notifyLimitReached(reasonText);
 }
 
 /**
@@ -752,6 +763,7 @@ function scheduleStuckCheck() {
       if (resumeAttempts >= COURSE_CONFIG.MAX_RESUME_ATTEMPTS) {
         warn('Course: max resume attempts reached, giving up');
         appendLog('视频自动恢复失败，请手动播放');
+        notifyVideoStuck(`视频自动恢复播放失败（已重试 ${COURSE_CONFIG.MAX_RESUME_ATTEMPTS} 次），请手动播放`);
         return;
       }
 
@@ -802,6 +814,22 @@ function pushProgress() {
 
   // Keep normalized course catalog and node picker dropdown in sync
   const catalog = refreshCourseCatalog(courseProgress.courseId);
+
+  // Keep remote monitor snapshot fresh and check for silent playback stalls
+  updateMonitorSnapshot({
+    courseId: courseProgress.courseId,
+    courseName: courseProgress.courseName,
+    currentChapter: courseProgress.currentChapter,
+    currentLesson: courseProgress.currentName,
+    completedLessons: courseProgress.completedLessons,
+    totalLessons: courseProgress.totalLessons,
+    curChapDone: courseProgress.curChapDone,
+    curChapLessons: courseProgress.curChapLessons,
+    remainingMinutes: courseProgress.remainingMinutes,
+    videoProgress: videoInfo.progress,
+    videoPaused: videoInfo.paused,
+  });
+  checkVideoStall(videoInfo);
 
   if (courseTransitioned && getSetting('studyLimitMode', 'none') === 'node') {
     if (getSetting('autoCourse', false)) {
@@ -915,12 +943,25 @@ function onVideoEnded() {
     autoCourseEnabled: getSetting('autoCourse', false),
   });
 
+  updateMonitorSnapshot({
+    courseId: courseProgress.courseId,
+    courseName: courseProgress.courseName,
+    currentChapter: courseProgress.currentChapter,
+    currentLesson: courseProgress.currentName,
+    completedLessons: courseProgress.completedLessons,
+    totalLessons: courseProgress.totalLessons,
+    videoProgress: 100,
+    videoPaused: false,
+  });
+
   // Re-invalidate cache — platform may navigate to next lesson
   invalidateCourseCache();
 
   // Check study limit on video end
   if (!running || !getSetting('autoCourse', false)) return;
   const limitMode = getSetting('studyLimitMode', 'none');
+  let stoppedByLimit = false;
+  let limitHint = '';
 
   if (limitMode === 'lessons') {
     const now = Date.now();
@@ -930,8 +971,10 @@ function onVideoEnded() {
       if (reached) {
         const targetLessons = getConfiguredLimitTarget('lessons');
         handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+        stoppedByLimit = true;
       } else if (state) {
-        appendLog(`刷课限额进度：已完成 ${state.completedLessons}/${state.target} 节`);
+        limitHint = `已完成 ${state.completedLessons}/${state.target} 节`;
+        appendLog(`刷课限额进度：${limitHint}`);
         pushStudyLimitUI(100);
       }
     }
@@ -939,9 +982,15 @@ function onVideoEnded() {
     const { reached, reason } = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
     if (reached) {
       handleLimitReached(reason || '已刷完目标节点');
+      stoppedByLimit = true;
     } else {
       pushStudyLimitUI(100);
     }
+  }
+
+  // Send per-lesson completion notification unless a limit-reached alert already fired
+  if (!stoppedByLimit) {
+    notifyLessonCompleted(courseProgress.currentName || '当前课时', limitHint);
   }
 }
 
@@ -1129,8 +1178,9 @@ export function startCourseMonitor() {
     });
   }
 
-  // Initial progress push
+  // Initial progress push & start remote monitor
   pushProgress();
+  startRemoteMonitor();
 }
 
 /**
@@ -1149,6 +1199,7 @@ export async function stopCourseMonitor() {
   clearTimeout(stuckTimer);
   stuckTimer = 0;
   stopLimitTimer();
+  stopRemoteMonitor();
 
   if (dirObserver) {
     dirObserver.disconnect();

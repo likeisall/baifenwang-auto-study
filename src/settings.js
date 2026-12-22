@@ -8,7 +8,7 @@
  * Reserved for future expansion: auto-course (自动刷课) settings group.
  */
 
-import { SETTINGS_KEY, STUDY_LIMIT_CONFIG } from './config.js';
+import { SETTINGS_KEY, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from './config.js';
 import { info, debug, warn } from './utils/logger.js';
 import { getStorageAdapter } from './utils/storage-adapter.js';
 
@@ -41,6 +41,34 @@ const DEFAULTS = {
   studyLimitNodeLabel: '',
   /** Prevent the site from detecting tab-switch / window minimization */
   disableVisibilityCheck: false,
+
+  // ---- Remote monitoring & notifications (远程监控与推送) ----
+  /** Master toggle for remote heartbeats and push notifications */
+  remoteMonitorEnabled: false,
+  /** Cloudflare Worker base URL for status dashboard, offline alerts, and CORS-free webhook relay */
+  remoteEndpoint: '',
+  /** Optional Worker MONITOR_TOKEN for authenticated API calls */
+  remoteToken: '',
+  /** Human-readable device label displayed in alerts and dashboard */
+  remoteDeviceName: '',
+  /** Push channel: 'none'|'bark'|'telegram'|'feishu'|'dingtalk'|'wecom'|'serverchan'|'webhook' */
+  remoteNotifyChannel: 'none',
+  /** Channel target URL / SendKey / Telegram Bot Token */
+  remoteNotifyUrl: '',
+  /** Extra parameter: Telegram Chat ID, or optional DingTalk/Feishu signing secret */
+  remoteNotifyExtra: '',
+  /** Alert when reaching study limit or target node */
+  remoteAlertLimitReached: true,
+  /** Alert when face verification retries exhaust / need manual intervention */
+  remoteAlertFaceFailure: true,
+  /** Alert when video stalls, fails to auto-resume, or tab goes offline */
+  remoteAlertVideoStuck: true,
+  /** Notify each time a lesson finishes */
+  remoteAlertLessonDone: true,
+  /** Periodic progress report interval in minutes (0 = disabled) */
+  remoteReportIntervalMin: REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN,
+  /** Minutes without heartbeat before Worker triggers an offline alert */
+  remoteOfflineThresholdMin: REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN,
 
   // ---- Image pool ----
   /** Enable weighted random selection based on per-image quality stats */

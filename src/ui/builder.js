@@ -21,6 +21,7 @@ import { checkPageVersion } from '../utils/version-checker.js';
 import { checkForUpdate, invalidateUpdateCache, ignoreVersion, clearIgnoredVersion } from '../utils/update-checker.js';
 import { estimateExportSize, formatSize, buildBackupBlob, parseBackupFile, buildSummary, executeImport } from '../utils/import-export.js';
 import { getSetting } from '../settings.js';
+import { recordMonitorLog, updateMonitorStatusText } from '../utils/remote-monitor.js';
 
 let panelEl = null;
 
@@ -1212,6 +1213,88 @@ function createPanelDOM() {
               <span class="bfw-toggle-slider"></span>
             </label>
           </div>
+
+          <div class="bfw-remote-box" id="bfw-remote-box">
+            <div class="bfw-remote-header">
+              <div class="bfw-remote-header-left" id="bfw-remote-header-toggle" title="点击展开/收起远程监控配置">
+                <span class="bfw-remote-title">${icons.send} 远程监控与推送</span>
+                <span class="bfw-remote-badge" id="bfw-remote-badge">未开启</span>
+              </div>
+              <div class="bfw-remote-header-right">
+                <button type="button" class="bfw-remote-expand-btn" id="bfw-remote-expand-btn" title="展开/收起配置">${icons.chevronDown}</button>
+                <label class="bfw-toggle">
+                  <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-remote-monitor" />
+                  <span class="bfw-toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="bfw-remote-body" id="bfw-remote-body">
+              <div class="bfw-remote-field">
+                <label for="bfw-remote-endpoint">Cloudflare Worker 中继地址（支持看板、离线告警与防跨域）</label>
+                <input type="url" class="bfw-remote-input" id="bfw-remote-endpoint" placeholder="https://your-worker.workers.dev（留空仅直连）" />
+              </div>
+              <div class="bfw-remote-grid-2">
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-token">访问密钥 Token</label>
+                  <input type="password" class="bfw-remote-input" id="bfw-remote-token" placeholder="可选，对应 MONITOR_TOKEN" />
+                </div>
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-device-name">设备名称</label>
+                  <input type="text" class="bfw-remote-input" id="bfw-remote-device-name" placeholder="如：宿舍电脑" maxlength="60" />
+                </div>
+              </div>
+              <div class="bfw-remote-field">
+                <label for="bfw-remote-channel">消息推送渠道</label>
+                <select class="bfw-remote-select" id="bfw-remote-channel">
+                  <option value="none">不推送（仅看板监控）</option>
+                  <option value="bark">Bark（iOS 推送）</option>
+                  <option value="telegram">Telegram Bot</option>
+                  <option value="feishu">飞书自定义机器人</option>
+                  <option value="dingtalk">钉钉自定义机器人</option>
+                  <option value="wecom">企业微信群机器人</option>
+                  <option value="serverchan">Server酱</option>
+                  <option value="webhook">自定义 Webhook (JSON)</option>
+                </select>
+              </div>
+              <div class="bfw-remote-field" id="bfw-remote-url-field" style="display: none;">
+                <label for="bfw-remote-notify-url" id="bfw-remote-url-label">推送地址</label>
+                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-url" placeholder="" />
+              </div>
+              <div class="bfw-remote-field" id="bfw-remote-extra-field" style="display: none;">
+                <label for="bfw-remote-notify-extra" id="bfw-remote-extra-label">附加参数</label>
+                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-extra" placeholder="" />
+              </div>
+              <div class="bfw-remote-checks">
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-limit" checked /> 达标/到节点停
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-face" checked /> 人脸验证失败
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-stuck" checked /> 卡住/页面离线
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-lesson" checked /> 每节完成通知
+                </label>
+              </div>
+              <div class="bfw-remote-grid-2">
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-report-min">定时汇报 (分钟, 0关)</label>
+                  <input type="number" class="bfw-remote-input" id="bfw-remote-report-min" min="0" max="240" step="5" value="30" />
+                </div>
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-offline-min">离线判定 (分钟)</label>
+                  <input type="number" class="bfw-remote-input" id="bfw-remote-offline-min" min="2" max="60" step="1" value="3" />
+                </div>
+              </div>
+              <div class="bfw-remote-actions">
+                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-test">${icons.send} 测试推送</button>
+                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-dashboard" disabled>打开看板</button>
+              </div>
+              <div class="bfw-remote-feedback" id="bfw-remote-feedback"></div>
+            </div>
+          </div>
         </div>
 
         <!-- Course Progress Section -->
@@ -1311,6 +1394,7 @@ function injectStyles() {
  * @param {string} message - The log message text
  */
 export function appendLog(message) {
+  recordMonitorLog(message);
   if (!panelEl) return;
   const logArea = panelEl.querySelector('#bfw-log-area');
   if (!logArea) return;
@@ -1334,11 +1418,13 @@ export function appendLog(message) {
  * @param {string} [text] - Override status text
  */
 export function setStatus(active, text) {
+  const resolved = text || (active ? '运行中 — 摄像头已替换' : '已停止');
+  updateMonitorStatusText(resolved);
   if (!panelEl) return;
   const dot = panelEl.querySelector('.bfw-status-dot');
   const label = panelEl.querySelector('.bfw-status-text');
   if (dot) dot.classList.toggle('inactive', !active);
-  if (label) label.textContent = text || (active ? '运行中 — 摄像头已替换' : '已停止');
+  if (label) label.textContent = resolved;
 }
 
 /**

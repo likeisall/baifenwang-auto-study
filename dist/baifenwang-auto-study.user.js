@@ -393,6 +393,33 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     PERSIST_INTERVAL_MS: 5000,
   };
 
+  // Remote monitor device ID storage key
+  const REMOTE_DEVICE_ID_KEY = 'bfw_remote_device_id';
+
+  // Remote monitoring & push notification defaults and bounds
+  const REMOTE_MONITOR_CONFIG = {
+    /** Heartbeat upload interval to Cloudflare Worker (ms) */
+    HEARTBEAT_INTERVAL_MS: 60 * 1000,
+    /** Minimum interval between triggered heartbeats (ms) */
+    HEARTBEAT_MIN_GAP_MS: 10 * 1000,
+    /** Seconds without video currentTime advancing before firing stuck alert */
+    STUCK_NO_PROGRESS_S: 180,
+    /** Cooldown between duplicate alerts of the same event type (ms) */
+    EVENT_COOLDOWN_MS: 120 * 1000,
+    /** Default periodic progress report interval in minutes (0 = disabled) */
+    DEFAULT_REPORT_INTERVAL_MIN: 30,
+    MIN_REPORT_INTERVAL_MIN: 0,
+    MAX_REPORT_INTERVAL_MIN: 240,
+    /** Default Worker offline alert threshold in minutes */
+    DEFAULT_OFFLINE_THRESHOLD_MIN: 3,
+    MIN_OFFLINE_THRESHOLD_MIN: 2,
+    MAX_OFFLINE_THRESHOLD_MIN: 60,
+    /** Max recent log lines included in heartbeat payload */
+    MAX_LOG_LINES: 20,
+    /** Request timeout for remote push/heartbeat calls (ms) */
+    REQUEST_TIMEOUT_MS: 12000,
+  };
+
   // Progress tracker behavior thresholds
   const PROGRESS_TRACKER_CONFIG = {
     /** Sessions shorter than this (seconds) with 0 lessons completed are discarded on end. */
@@ -760,6 +787,34 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     studyLimitNodeLabel: '',
     /** Prevent the site from detecting tab-switch / window minimization */
     disableVisibilityCheck: false,
+
+    // ---- Remote monitoring & notifications (远程监控与推送) ----
+    /** Master toggle for remote heartbeats and push notifications */
+    remoteMonitorEnabled: false,
+    /** Cloudflare Worker base URL for status dashboard, offline alerts, and CORS-free webhook relay */
+    remoteEndpoint: '',
+    /** Optional Worker MONITOR_TOKEN for authenticated API calls */
+    remoteToken: '',
+    /** Human-readable device label displayed in alerts and dashboard */
+    remoteDeviceName: '',
+    /** Push channel: 'none'|'bark'|'telegram'|'feishu'|'dingtalk'|'wecom'|'serverchan'|'webhook' */
+    remoteNotifyChannel: 'none',
+    /** Channel target URL / SendKey / Telegram Bot Token */
+    remoteNotifyUrl: '',
+    /** Extra parameter: Telegram Chat ID, or optional DingTalk/Feishu signing secret */
+    remoteNotifyExtra: '',
+    /** Alert when reaching study limit or target node */
+    remoteAlertLimitReached: true,
+    /** Alert when face verification retries exhaust / need manual intervention */
+    remoteAlertFaceFailure: true,
+    /** Alert when video stalls, fails to auto-resume, or tab goes offline */
+    remoteAlertVideoStuck: true,
+    /** Notify each time a lesson finishes */
+    remoteAlertLessonDone: true,
+    /** Periodic progress report interval in minutes (0 = disabled) */
+    remoteReportIntervalMin: REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN,
+    /** Minutes without heartbeat before Worker triggers an offline alert */
+    remoteOfflineThresholdMin: REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN,
 
     // ---- Image pool ----
     /** Enable weighted random selection based on per-image quality stats */
@@ -7991,6 +8046,208 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     font-size: 10px;
     color: #a6adc8;
   }
+
+  /* ================================================================
+   * Remote Monitor & Push Notifications (远程监控与推送)
+   * ================================================================ */
+
+  .bfw-remote-box {
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bfw-remote-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-remote-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    cursor: pointer;
+    flex: 1;
+  }
+
+  .bfw-remote-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-remote-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #89b4fa;
+  }
+
+  .bfw-remote-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #313244;
+    color: #a6adc8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 110px;
+  }
+
+  .bfw-remote-badge.is-ok {
+    background: rgba(166, 227, 161, 0.16);
+    color: #a6e3a1;
+  }
+
+  .bfw-remote-badge.is-direct {
+    background: rgba(137, 180, 250, 0.16);
+    color: #89b4fa;
+  }
+
+  .bfw-remote-badge.is-error {
+    background: rgba(243, 139, 168, 0.16);
+    color: #f38ba8;
+  }
+
+  .bfw-remote-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .bfw-remote-expand-btn {
+    background: transparent;
+    border: none;
+    color: #a6adc8;
+    cursor: pointer;
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.15s, color 0.15s;
+  }
+
+  .bfw-remote-expand-btn:hover {
+    color: #cdd6f4;
+  }
+
+  .bfw-remote-box.expanded .bfw-remote-expand-btn {
+    transform: rotate(180deg);
+  }
+
+  .bfw-remote-body {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 6px;
+    border-top: 1px dashed #313244;
+  }
+
+  .bfw-remote-box.expanded .bfw-remote-body {
+    display: flex;
+  }
+
+  .bfw-remote-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .bfw-remote-field label {
+    font-size: 10px;
+    color: #a6adc8;
+  }
+
+  .bfw-remote-input,
+  .bfw-remote-select {
+    width: 100%;
+    padding: 5px 7px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 11px;
+    outline: none;
+    box-sizing: border-box;
+  }
+
+  .bfw-remote-input:focus,
+  .bfw-remote-select:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-remote-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .bfw-remote-checks {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 8px;
+    padding: 4px 0 2px;
+  }
+
+  .bfw-remote-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    color: #bac2de;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .bfw-remote-check input {
+    accent-color: #89b4fa;
+    margin: 0;
+  }
+
+  .bfw-remote-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .bfw-remote-actions .bfw-btn {
+    flex: 1;
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+
+  .bfw-remote-actions .bfw-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .bfw-remote-feedback {
+    font-size: 10px;
+    min-height: 14px;
+    color: #a6adc8;
+    line-height: 1.3;
+  }
+
+  .bfw-remote-feedback.ok {
+    color: #a6e3a1;
+  }
+
+  .bfw-remote-feedback.error {
+    color: #f38ba8;
+  }
 `;
 
   /**
@@ -8451,6 +8708,722 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       img.src = dataUrl;
     });
   }
+
+  /**
+   * @file Remote monitoring & push notification client for baifenwang-auto-study.
+   *
+   * Capabilities:
+   *   1. Periodic heartbeat upload to the Cloudflare Worker (/api/v1/monitor/heartbeat),
+   *      powering the mobile status dashboard (/monitor) and Cron-based offline alerts.
+   *   2. Multi-channel push notifications (Bark, Telegram, Feishu, DingTalk, WeCom,
+   *      ServerChan, Custom Webhook) relayed through the Worker (CORS-free) with
+   *      direct-fetch fallback when no Worker URL is configured.
+   *   3. Alert triggers with per-event toggles and anti-spam cooldowns:
+   *      - Study limit / target node reached
+   *      - Face verification retry exhaustion / manual intervention needed
+   *      - Video stuck / silent stall (no currentTime progress) / offline
+   *      - Per-lesson completion and periodic progress reports
+   */
+
+
+  const VALID_CHANNELS = ['none', 'bark', 'telegram', 'feishu', 'dingtalk', 'wecom', 'serverchan', 'webhook'];
+
+  /** @type {boolean} Whether the remote monitor lifecycle is running */
+  let started = false;
+
+  /** @type {number} Heartbeat timeout handle */
+  let heartbeatTimer = 0;
+
+  /** @type {number} Periodic progress report interval handle */
+  let reportTimer = 0;
+
+  /** @type {number} Timestamp of last sent heartbeat */
+  let lastHeartbeatSentAt = 0;
+
+  /** @type {number} Last time periodic progress report was sent */
+  let lastReportSentAt = 0;
+
+  /** @type {Map<string, number>} Cooldown map per alert event key */
+  const lastEventSentAt = new Map();
+
+  /** @type {string[]} Ring buffer of recent panel log lines */
+  const recentLogs = [];
+
+  /** @type {Array<(status: { state: string, text: string, lastOkAt: number }) => void>} */
+  const statusListeners = [];
+
+  /** Connection status shown in panel UI */
+  let connectionStatus = {
+    state: 'idle', // 'idle' | 'ok' | 'direct' | 'error'
+    text: '未开启',
+    lastOkAt: 0,
+  };
+
+  /** Latest runtime snapshot populated by course-processor / builder */
+  const snapshot = {
+    courseId: '',
+    courseName: '',
+    currentChapter: '',
+    currentLesson: '',
+    completedLessons: 0,
+    totalLessons: 0,
+    curChapDone: 0,
+    curChapLessons: 0,
+    remainingMinutes: 0,
+    videoProgress: 0,
+    videoPaused: true,
+    statusText: '',
+    limitSnapshot: null,
+  };
+
+  /** Video silent-stall detector state */
+  let lastObservedVideoTime = -1;
+  let lastVideoProgressAt = 0;
+  let stallAlertFiredForCurrentStall = false;
+
+  // ---------------------------------------------------------------------------
+  // Identity & config helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Return a stable per-browser device ID persisted in localStorage.
+   * @returns {string}
+   */
+  function getRemoteDeviceId() {
+    try {
+      const existing = localStorage.getItem(REMOTE_DEVICE_ID_KEY);
+      if (existing && existing.trim()) return existing.trim();
+      const generated = `dev-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem(REMOTE_DEVICE_ID_KEY, generated);
+      return generated;
+    } catch {
+      return 'dev-browser';
+    }
+  }
+
+  /**
+   * Return the human-readable device name (user-configured or fallback deviceId).
+   * @returns {string}
+   */
+  function getRemoteDeviceName() {
+    const custom = String(getSetting('remoteDeviceName', '') || '').trim();
+    return custom || getRemoteDeviceId();
+  }
+
+  /**
+   * Normalize a Cloudflare Worker base URL (strips trailing slashes).
+   * @param {string} raw
+   * @returns {string}
+   */
+  function normalizeWorkerEndpoint(raw) {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    if (!/^https?:\/\//i.test(trimmed)) return '';
+    return trimmed;
+  }
+
+  /**
+   * Build the mobile dashboard URL for the configured Worker endpoint.
+   * @returns {string}
+   */
+  function getRemoteDashboardUrl() {
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    if (!endpoint) return '';
+    const token = String(getSetting('remoteToken', '') || '').trim();
+    return token
+      ? `${endpoint}/monitor?token=${encodeURIComponent(token)}`
+      : `${endpoint}/monitor`;
+  }
+
+  function getNotifyConfig() {
+    const channel = String(getSetting('remoteNotifyChannel', 'none') || 'none').trim().toLowerCase();
+    return {
+      channel: VALID_CHANNELS.includes(channel) ? channel : 'none',
+      url: String(getSetting('remoteNotifyUrl', '') || '').trim(),
+      extra: String(getSetting('remoteNotifyExtra', '') || '').trim(),
+    };
+  }
+
+  function setConnectionStatus(state, text, okNow = false) {
+    connectionStatus = {
+      state,
+      text,
+      lastOkAt: okNow ? Date.now() : connectionStatus.lastOkAt,
+    };
+    for (const fn of statusListeners) {
+      try { fn(connectionStatus); } catch { /* noop */ }
+    }
+  }
+
+  function onRemoteStatusChange(fn) {
+    statusListeners.push(fn);
+    try { fn(connectionStatus); } catch { /* noop */ }
+    return () => {
+      const idx = statusListeners.indexOf(fn);
+      if (idx >= 0) statusListeners.splice(idx, 1);
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // State updates from other modules
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Record a UI log line into the ring buffer sent with heartbeats.
+   * @param {string} line
+   */
+  function recordMonitorLog(line) {
+    if (!line) return;
+    const now = new Date();
+    const ts = now.toTimeString().slice(0, 8);
+    recentLogs.push(`[${ts}] ${String(line).slice(0, 180)}`);
+    while (recentLogs.length > REMOTE_MONITOR_CONFIG.MAX_LOG_LINES) {
+      recentLogs.shift();
+    }
+  }
+
+  /**
+   * Update the status text shown on the remote dashboard.
+   * @param {string} text
+   */
+  function updateMonitorStatusText(text) {
+    snapshot.statusText = String(text || '').slice(0, 160);
+  }
+
+  /**
+   * Merge latest course/video/limit progress into the monitor snapshot.
+   * @param {Object} partial
+   */
+  function updateMonitorSnapshot(partial) {
+    if (!partial || typeof partial !== 'object') return;
+    Object.assign(snapshot, partial);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Network helpers (Worker relay + direct fallback)
+  // ---------------------------------------------------------------------------
+
+  async function fetchWithTimeout(url, options = {}) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), REMOTE_MONITOR_CONFIG.REQUEST_TIMEOUT_MS)
+      : 0;
+
+    try {
+      return await fetch(url, {
+        ...options,
+        signal: controller ? controller.signal : undefined,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function buildWorkerHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    const token = String(getSetting('remoteToken', '') || '').trim();
+    if (token) headers['X-Monitor-Token'] = token;
+    return headers;
+  }
+
+  /**
+   * Attempt a direct browser push when no Worker endpoint is configured.
+   * Works for CORS-friendly endpoints (Bark, Telegram, CORS-enabled custom webhooks).
+   */
+  async function sendDirectNotification(notifyCfg, payload) {
+    const { channel, url, extra } = notifyCfg;
+    if (!channel || channel === 'none') {
+      return { ok: false, message: '未选择推送渠道' };
+    }
+    if (!url) {
+      return { ok: false, message: '请填写推送地址或 Token' };
+    }
+
+    try {
+      if (channel === 'bark') {
+        const cleanUrl = url.replace(/\/+$/, '');
+        const res = await fetchWithTimeout(cleanUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: payload.title,
+            body: payload.body,
+            group: '百分网刷课',
+          }),
+        });
+        return res.ok
+          ? { ok: true, message: 'Bark 直连推送成功' }
+          : { ok: false, message: `Bark 返回 HTTP ${res.status}` };
+      }
+
+      if (channel === 'telegram') {
+        if (!extra) return { ok: false, message: '请填写 Telegram Chat ID' };
+        const apiUrl = /^https?:\/\//i.test(url)
+          ? `${url.replace(/\/+$/, '')}/sendMessage`
+          : `https://api.telegram.org/bot${encodeURIComponent(url)}/sendMessage`;
+        const res = await fetchWithTimeout(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: extra,
+            text: `${payload.title}\n${payload.body}`,
+            disable_web_page_preview: true,
+          }),
+        });
+        return res.ok
+          ? { ok: true, message: 'Telegram 推送成功' }
+          : { ok: false, message: `Telegram 返回 HTTP ${res.status}` };
+      }
+
+      if (channel === 'webhook') {
+        const res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'baifenwang-auto-study',
+            ...payload,
+            timestamp: new Date().toISOString(),
+          }),
+        });
+        return res.ok
+          ? { ok: true, message: 'Webhook 推送成功' }
+          : { ok: false, message: `Webhook 返回 HTTP ${res.status}` };
+      }
+
+      return {
+        ok: false,
+        message: `${channel} 渠道受浏览器跨域限制，请填写 Cloudflare Worker 地址中转`,
+      };
+    } catch (e) {
+      const msg = e?.name === 'AbortError'
+        ? '请求超时'
+        : '直连失败（可能受浏览器 CORS 限制，建议填写 Cloudflare Worker 地址中转）';
+      return { ok: false, message: msg };
+    }
+  }
+
+  /**
+   * Send an alert/notification via Worker relay (preferred) or direct fetch.
+   *
+   * @param {string} event - 'limit_reached'|'face_failure'|'video_stuck'|'lesson_done'|'progress_report'|'test'
+   * @param {{ level?: 'info'|'success'|'warn'|'error', title: string, body: string, data?: Object, force?: boolean }} opts
+   * @returns {Promise<{ ok: boolean, message: string }>}
+   */
+  async function sendRemoteAlert(event, opts) {
+    const force = Boolean(opts?.force);
+    if (!force && !getSetting('remoteMonitorEnabled', false)) {
+      return { ok: false, message: '远程监控未开启' };
+    }
+
+    // Cooldown guard (skipped for test & limit_reached)
+    if (!force && event !== 'limit_reached' && event !== 'lesson_done') {
+      const prev = lastEventSentAt.get(event) || 0;
+      if (Date.now() - prev < REMOTE_MONITOR_CONFIG.EVENT_COOLDOWN_MS) {
+        debug(`RemoteMonitor: suppressing "${event}" (cooldown active)`);
+        return { ok: false, message: '冷却中已跳过' };
+      }
+    }
+
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    const notifyConfig = getNotifyConfig();
+    const payload = {
+      deviceId: getRemoteDeviceId(),
+      deviceName: getRemoteDeviceName(),
+      event,
+      level: opts?.level || 'info',
+      title: opts?.title || '百分网刷课提醒',
+      body: opts?.body || '',
+      data: opts?.data || {},
+      notifyConfig,
+    };
+
+    if (!endpoint) {
+      const directRes = await sendDirectNotification(notifyConfig, payload);
+      if (directRes.ok) {
+        lastEventSentAt.set(event, Date.now());
+        setConnectionStatus('direct', '直连推送正常', true);
+      } else if (!force) {
+        warn(`RemoteMonitor: direct alert "${event}" failed: ${directRes.message}`);
+      }
+      return directRes;
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${endpoint}/api/v1/monitor/notify`, {
+        method: 'POST',
+        headers: buildWorkerHeaders(),
+        body: JSON.stringify(payload),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        setConnectionStatus('error', '密钥错误 (401)');
+        return { ok: false, message: 'Worker 认证失败（401），请检查访问密钥 Token' };
+      }
+      if (res.ok && data.ok !== false) {
+        lastEventSentAt.set(event, Date.now());
+        setConnectionStatus('ok', 'Worker 已连接', true);
+        return { ok: true, message: `推送成功 (${data.delivery?.channel || notifyConfig.channel})` };
+      }
+
+      const errMsg = data.delivery?.error || data.message || `HTTP ${res.status}`;
+      warn(`RemoteMonitor: worker relay failed for "${event}": ${errMsg}`);
+      return { ok: false, message: `推送失败：${errMsg}` };
+    } catch (e) {
+      const msg = e?.name === 'AbortError' ? '连接 Worker 超时' : `连接 Worker 失败: ${e?.message || e}`;
+      setConnectionStatus('error', '连接失败');
+      warn(`RemoteMonitor: ${msg}`);
+      return { ok: false, message: msg };
+    }
+  }
+
+  /**
+   * Upload current status heartbeat to Cloudflare Worker.
+   * @param {boolean} [force=false]
+   * @returns {Promise<boolean>}
+   */
+  async function sendHeartbeat(force = false, bypassEnabled = false) {
+    if (!bypassEnabled && !getSetting('remoteMonitorEnabled', false)) return false;
+
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    if (!endpoint) {
+      const cfg = getNotifyConfig();
+      if (cfg.channel !== 'none' && cfg.url) {
+        setConnectionStatus('direct', '直连推送模式（无看板/离线告警）');
+      } else {
+        setConnectionStatus('idle', '请配置 Worker 或推送渠道');
+      }
+      return false;
+    }
+
+    const now = Date.now();
+    if (!force && now - lastHeartbeatSentAt < REMOTE_MONITOR_CONFIG.HEARTBEAT_MIN_GAP_MS) {
+      return false;
+    }
+    lastHeartbeatSentAt = now;
+
+    const body = {
+      deviceId: getRemoteDeviceId(),
+      deviceName: getRemoteDeviceName(),
+      courseId: snapshot.courseId,
+      courseName: snapshot.courseName,
+      currentChapter: snapshot.currentChapter,
+      currentLesson: snapshot.currentLesson,
+      completedLessons: snapshot.completedLessons,
+      totalLessons: snapshot.totalLessons,
+      curChapDone: snapshot.curChapDone,
+      curChapLessons: snapshot.curChapLessons,
+      remainingMinutes: snapshot.remainingMinutes,
+      videoProgress: snapshot.videoProgress,
+      videoPaused: snapshot.videoPaused,
+      autoCourse: getSetting('autoCourse', false),
+      faceAutoClick: getSetting('faceAutoClick', true),
+      statusText: snapshot.statusText,
+      limitSnapshot: snapshot.limitSnapshot,
+      offlineAlertEnabled: getSetting('remoteAlertVideoStuck', true),
+      offlineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
+      notifyConfig: getNotifyConfig(),
+      recentLogs: recentLogs.slice(-20),
+    };
+
+    try {
+      const res = await fetchWithTimeout(`${endpoint}/api/v1/monitor/heartbeat`, {
+        method: 'POST',
+        headers: buildWorkerHeaders(),
+        body: JSON.stringify(body),
+      });
+
+      if (res.status === 401) {
+        setConnectionStatus('error', '密钥错误 (401)');
+        return false;
+      }
+      if (!res.ok) {
+        setConnectionStatus('error', `心跳失败 (${res.status})`);
+        return false;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      setConnectionStatus(
+        'ok',
+        data.kvEnabled === false ? 'Worker 已连 (未绑KV)' : 'Worker 在线同步中',
+        true,
+      );
+      return true;
+    } catch (e) {
+      debug('RemoteMonitor: heartbeat failed:', e?.message || e);
+      setConnectionStatus('error', 'Worker 连接失败');
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Domain-specific alert helpers
+  // ---------------------------------------------------------------------------
+
+  function buildProgressSummaryLines(extraLines = []) {
+    const lines = [
+      `设备：${getRemoteDeviceName()}`,
+      snapshot.courseName ? `课程：${snapshot.courseName}` : '',
+      snapshot.currentLesson
+        ? `当前：${snapshot.currentLesson}${snapshot.currentChapter ? `（${snapshot.currentChapter}）` : ''}`
+        : '',
+      snapshot.totalLessons > 0
+        ? `总进度：${snapshot.completedLessons}/${snapshot.totalLessons} 节${snapshot.remainingMinutes > 0 ? `（预计剩余 ${snapshot.remainingMinutes} 分钟）` : ''}`
+        : '',
+      ...extraLines,
+    ];
+    return lines.filter(Boolean).join('\n');
+  }
+
+  /**
+   * Notify when study limit (lessons / minutes / target chapter or lesson node) is reached.
+   * @param {string} reasonText
+   */
+  function notifyLimitReached(reasonText) {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertLimitReached', true)) return;
+
+    sendRemoteAlert('limit_reached', {
+      level: 'success',
+      title: `🎯 刷课达标已停止 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `停止原因：${reasonText}`,
+        '已自动暂停视频并关闭自动刷课与人脸验证。',
+      ]),
+      data: { reason: reasonText },
+    });
+  }
+
+  /**
+   * Notify when face verification retries exhaust or require manual intervention.
+   * @param {string} detailText
+   */
+  function notifyFaceFailure(detailText) {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertFaceFailure', true)) return;
+
+    sendRemoteAlert('face_failure', {
+      level: 'error',
+      title: `🚨 人脸验证异常需处理 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `异常详情：${detailText}`,
+        '请尽快检查页面并手动完成验证或切换真实摄像头。',
+      ]),
+      data: { detail: detailText },
+    });
+  }
+
+  /**
+   * Notify when video playback stalls or auto-resume fails.
+   * @param {string} detailText
+   */
+  function notifyVideoStuck(detailText) {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertVideoStuck', true)) return;
+
+    sendRemoteAlert('video_stuck', {
+      level: 'warn',
+      title: `⚠️ 视频播放异常/卡住 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `异常详情：${detailText}`,
+        `当前视频进度：${snapshot.videoProgress}%${snapshot.videoPaused ? '（已暂停）' : ''}`,
+      ]),
+      data: { detail: detailText, videoProgress: snapshot.videoProgress },
+    });
+  }
+
+  /**
+   * Notify when a single lesson finishes playing.
+   * @param {string} lessonName
+   * @param {string} [limitText='']
+   */
+  function notifyLessonCompleted(lessonName, limitText = '') {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertLessonDone', true)) return;
+
+    sendRemoteAlert('lesson_done', {
+      level: 'info',
+      title: `✅ 已完成一节课 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `刚完成：${lessonName}` ,
+        limitText ? `限额进度：${limitText}` : '',
+      ]),
+      data: { lessonName },
+    });
+  }
+
+  /**
+   * Send periodic progress summary report.
+   */
+  function sendPeriodicProgressReport() {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    if (!getSetting('autoCourse', false)) return;
+    const intervalMin = Number(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN)) || 0;
+    if (intervalMin <= 0) return;
+
+    const now = Date.now();
+    if (now - lastReportSentAt < intervalMin * 60 * 1000 - 15000) return;
+    lastReportSentAt = now;
+
+    const limitLine = snapshot.limitSnapshot && snapshot.limitSnapshot.mode !== 'none'
+      ? `当前限额：${snapshot.limitSnapshot.label}（${snapshot.limitSnapshot.detail}）`
+      : '';
+
+    sendRemoteAlert('progress_report', {
+      level: 'info',
+      title: `📊 定时进度汇报 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `视频播放：${snapshot.videoProgress}%${snapshot.videoPaused ? '（暂停）' : '（播放中）'}`,
+        limitLine,
+      ]),
+    });
+  }
+
+  /**
+   * Check whether video playback has silently stalled (currentTime unchanged for STUCK_NO_PROGRESS_S).
+   * Called periodically from course-processor's pushProgress().
+   *
+   * @param {{ currentTime: number, duration: number, paused: boolean, ended: boolean }} videoInfo
+   * @param {number} [now=Date.now()]
+   */
+  function checkVideoStall(videoInfo, now = Date.now()) {
+    if (!getSetting('autoCourse', false) || !videoInfo || videoInfo.duration <= 0 || videoInfo.ended) {
+      lastObservedVideoTime = -1;
+      lastVideoProgressAt = 0;
+      stallAlertFiredForCurrentStall = false;
+      return;
+    }
+
+    const curTime = Number(videoInfo.currentTime) || 0;
+    if (lastObservedVideoTime < 0 || Math.abs(curTime - lastObservedVideoTime) >= 0.5) {
+      lastObservedVideoTime = curTime;
+      lastVideoProgressAt = now;
+      stallAlertFiredForCurrentStall = false;
+      return;
+    }
+
+    const stalledSec = (now - lastVideoProgressAt) / 1000;
+    if (!stallAlertFiredForCurrentStall && stalledSec >= REMOTE_MONITOR_CONFIG.STUCK_NO_PROGRESS_S) {
+      stallAlertFiredForCurrentStall = true;
+      const min = Math.round(stalledSec / 60);
+      notifyVideoStuck(`视频画面已连续 ${min} 分钟无进度推进（可能缓冲卡死、被弹窗阻断或需登录）`);
+    }
+  }
+
+  /**
+   * Send a test notification (and test Worker heartbeat if endpoint is configured).
+   * @returns {Promise<{ ok: boolean, message: string }>}
+   */
+  async function sendTestNotification() {
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    const notifyCfg = getNotifyConfig();
+
+    // If Worker is configured, test heartbeat too even if channel is 'none'
+    if (endpoint && notifyCfg.channel === 'none') {
+      const hbOk = await sendHeartbeat(true, true);
+      return hbOk
+        ? { ok: true, message: 'Worker 心跳连通成功（未配置推送渠道）' }
+        : { ok: false, message: 'Worker 连接失败，请检查地址和密钥' };
+    }
+
+    if (endpoint) {
+      await sendHeartbeat(true, true);
+    }
+
+    return sendRemoteAlert('test', {
+      level: 'info',
+      force: true,
+      title: `🔔 测试推送 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        '这是一条来自「百分网自动刷课助手」的远程监控测试消息。',
+        endpoint ? `监控看板：${endpoint}/monitor` : '当前为直连推送模式（未配置 Worker 中继）',
+      ]),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle timers
+  // ---------------------------------------------------------------------------
+
+  function scheduleNextHeartbeat() {
+    clearTimeout(heartbeatTimer);
+    heartbeatTimer = 0;
+    if (!started || !getSetting('remoteMonitorEnabled', false)) return;
+
+    heartbeatTimer = setTimeout(async () => {
+      await sendHeartbeat(false);
+      scheduleNextHeartbeat();
+    }, REMOTE_MONITOR_CONFIG.HEARTBEAT_INTERVAL_MS);
+  }
+
+  function restartReportTimer() {
+    clearInterval(reportTimer);
+    reportTimer = 0;
+    if (!started || !getSetting('remoteMonitorEnabled', false)) return;
+
+    const intervalMin = Number(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN)) || 0;
+    if (intervalMin <= 0) return;
+
+    if (!lastReportSentAt) lastReportSentAt = Date.now();
+    // Poll every 30s so interval changes take effect promptly
+    reportTimer = setInterval(sendPeriodicProgressReport, 30 * 1000);
+  }
+
+  /**
+   * Start the remote monitoring lifecycle (idempotent).
+   */
+  function startRemoteMonitor() {
+    if (started) return;
+    started = true;
+
+    if (getSetting('remoteMonitorEnabled', false)) {
+      info('RemoteMonitor: started');
+      sendHeartbeat(true);
+      scheduleNextHeartbeat();
+      restartReportTimer();
+    } else {
+      setConnectionStatus('idle', '未开启');
+    }
+  }
+
+  // React to setting changes dynamically
+  function onRemoteConfigChange() {
+    if (!getSetting('remoteMonitorEnabled', false)) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = 0;
+      clearInterval(reportTimer);
+      reportTimer = 0;
+      setConnectionStatus('idle', '未开启');
+      return;
+    }
+
+    if (!started) started = true;
+    sendHeartbeat(true);
+    scheduleNextHeartbeat();
+    restartReportTimer();
+  }
+
+  onChange('remoteMonitorEnabled', onRemoteConfigChange);
+  onChange('remoteEndpoint', onRemoteConfigChange);
+  onChange('remoteToken', onRemoteConfigChange);
+  onChange('remoteDeviceName', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteNotifyChannel', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteNotifyUrl', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteNotifyExtra', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteOfflineThresholdMin', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteAlertVideoStuck', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteReportIntervalMin', restartReportTimer);
+  onChange('autoCourse', () => {
+    if (getSetting('remoteMonitorEnabled', false)) {
+      lastReportSentAt = Date.now();
+      sendHeartbeat(true);
+      restartReportTimer();
+    }
+  });
 
   /**
    * @file Face preview & test modal — lets the user preview post-mutation output,
@@ -9357,6 +10330,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     // ---- Study limit controls (none / lessons / minutes / node) ----
     bindStudyLimit(panel);
+
+    // ---- Remote monitoring & push notifications ----
+    bindRemoteMonitor(panel);
   }
 
   /**
@@ -9517,6 +10493,273 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     onChange('studyLimitNodeCourseId', renderLimitControls);
 
     renderLimitControls();
+  }
+
+  const REMOTE_CHANNEL_UI = {
+    bark: {
+      urlLabel: 'Bark 推送地址',
+      urlPlaceholder: 'https://api.day.app/你的DeviceKey',
+    },
+    telegram: {
+      urlLabel: 'Telegram Bot Token（或反代地址）',
+      urlPlaceholder: '123456:ABC-DEF...',
+      extraLabel: 'Telegram Chat ID',
+      extraPlaceholder: '接收消息的 Chat ID',
+    },
+    feishu: {
+      urlLabel: '飞书 Webhook 地址',
+      urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+      extraLabel: '签名校验 Secret（可选）',
+      extraPlaceholder: '未开启签名校验可留空',
+    },
+    dingtalk: {
+      urlLabel: '钉钉 Webhook 地址',
+      urlPlaceholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+      extraLabel: '加签 Secret（可选）',
+      extraPlaceholder: 'SEC...（未开启加签可留空）',
+    },
+    wecom: {
+      urlLabel: '企业微信 Webhook 地址',
+      urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+    },
+    serverchan: {
+      urlLabel: 'Server酱 SendKey（或完整 URL）',
+      urlPlaceholder: 'SCT...',
+    },
+    webhook: {
+      urlLabel: '自定义 Webhook URL（JSON POST）',
+      urlPlaceholder: 'https://example.com/webhook',
+    },
+  };
+
+  /**
+   * Bind remote monitoring & push notification settings card in the panel.
+   * @param {HTMLElement} panel
+   */
+  function bindRemoteMonitor(panel) {
+    const box = panel.querySelector('#bfw-remote-box');
+    const headerToggle = panel.querySelector('#bfw-remote-header-toggle');
+    const expandBtn = panel.querySelector('#bfw-remote-expand-btn');
+    const masterToggle = panel.querySelector('#bfw-toggle-remote-monitor');
+    const badgeEl = panel.querySelector('#bfw-remote-badge');
+    const endpointEl = panel.querySelector('#bfw-remote-endpoint');
+    const tokenEl = panel.querySelector('#bfw-remote-token');
+    const deviceNameEl = panel.querySelector('#bfw-remote-device-name');
+    const channelEl = panel.querySelector('#bfw-remote-channel');
+    const urlField = panel.querySelector('#bfw-remote-url-field');
+    const urlLabel = panel.querySelector('#bfw-remote-url-label');
+    const urlInput = panel.querySelector('#bfw-remote-notify-url');
+    const extraField = panel.querySelector('#bfw-remote-extra-field');
+    const extraLabel = panel.querySelector('#bfw-remote-extra-label');
+    const extraInput = panel.querySelector('#bfw-remote-notify-extra');
+    const alertLimitEl = panel.querySelector('#bfw-remote-alert-limit');
+    const alertFaceEl = panel.querySelector('#bfw-remote-alert-face');
+    const alertStuckEl = panel.querySelector('#bfw-remote-alert-stuck');
+    const alertLessonEl = panel.querySelector('#bfw-remote-alert-lesson');
+    const reportMinEl = panel.querySelector('#bfw-remote-report-min');
+    const offlineMinEl = panel.querySelector('#bfw-remote-offline-min');
+    const testBtn = panel.querySelector('#bfw-btn-remote-test');
+    const dashboardBtn = panel.querySelector('#bfw-btn-remote-dashboard');
+    const feedbackEl = panel.querySelector('#bfw-remote-feedback');
+
+    if (!box || !masterToggle || !channelEl) return;
+
+    function setFeedback(text, kind = '') {
+      if (!feedbackEl) return;
+      feedbackEl.textContent = text;
+      feedbackEl.className = `bfw-remote-feedback${kind ? ` ${kind}` : ''}`;
+    }
+
+    function renderChannelFields() {
+      const ch = getSetting('remoteNotifyChannel', 'none');
+      channelEl.value = ch;
+      const meta = REMOTE_CHANNEL_UI[ch];
+
+      if (urlField && urlLabel && urlInput) {
+        if (meta) {
+          urlField.style.display = '';
+          urlLabel.textContent = meta.urlLabel;
+          urlInput.placeholder = meta.urlPlaceholder;
+        } else {
+          urlField.style.display = 'none';
+        }
+      }
+
+      if (extraField && extraLabel && extraInput) {
+        if (meta?.extraLabel) {
+          extraField.style.display = '';
+          extraLabel.textContent = meta.extraLabel;
+          extraInput.placeholder = meta.extraPlaceholder || '';
+        } else {
+          extraField.style.display = 'none';
+        }
+      }
+    }
+
+    function refreshDashboardButton() {
+      if (!dashboardBtn) return;
+      const url = getRemoteDashboardUrl();
+      dashboardBtn.disabled = !url;
+      dashboardBtn.title = url ? `打开远程监控看板 (${url})` : '请先填写 Cloudflare Worker 地址';
+    }
+
+    function syncInputsFromSettings() {
+      masterToggle.checked = Boolean(getSetting('remoteMonitorEnabled', false));
+      if (endpointEl && document.activeElement !== endpointEl) endpointEl.value = getSetting('remoteEndpoint', '');
+      if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = getSetting('remoteToken', '');
+      if (deviceNameEl && document.activeElement !== deviceNameEl) deviceNameEl.value = getSetting('remoteDeviceName', '');
+      if (urlInput && document.activeElement !== urlInput) urlInput.value = getSetting('remoteNotifyUrl', '');
+      if (extraInput && document.activeElement !== extraInput) extraInput.value = getSetting('remoteNotifyExtra', '');
+      if (alertLimitEl) alertLimitEl.checked = Boolean(getSetting('remoteAlertLimitReached', true));
+      if (alertFaceEl) alertFaceEl.checked = Boolean(getSetting('remoteAlertFaceFailure', true));
+      if (alertStuckEl) alertStuckEl.checked = Boolean(getSetting('remoteAlertVideoStuck', true));
+      if (alertLessonEl) alertLessonEl.checked = Boolean(getSetting('remoteAlertLessonDone', true));
+      if (reportMinEl && document.activeElement !== reportMinEl) {
+        reportMinEl.value = String(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN));
+      }
+      if (offlineMinEl && document.activeElement !== offlineMinEl) {
+        offlineMinEl.value = String(getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN));
+      }
+      renderChannelFields();
+      refreshDashboardButton();
+    }
+
+    function toggleExpanded() {
+      box.classList.toggle('expanded');
+    }
+
+    if (headerToggle) headerToggle.addEventListener('click', toggleExpanded);
+    if (expandBtn) expandBtn.addEventListener('click', toggleExpanded);
+
+    masterToggle.addEventListener('change', () => {
+      const enabled = masterToggle.checked;
+      setSetting('remoteMonitorEnabled', enabled);
+      if (enabled) {
+        // Auto-expand when user turns it on without configuring endpoint/channel yet
+        const hasConfig = Boolean(getSetting('remoteEndpoint', '') || getSetting('remoteNotifyUrl', ''));
+        if (!hasConfig) box.classList.add('expanded');
+        appendLog('远程监控与推送已开启');
+      } else {
+        appendLog('远程监控与推送已关闭');
+      }
+    });
+
+    if (endpointEl) {
+      endpointEl.addEventListener('change', () => {
+        setSetting('remoteEndpoint', endpointEl.value.trim());
+        refreshDashboardButton();
+      });
+    }
+    if (tokenEl) {
+      tokenEl.addEventListener('change', () => {
+        setSetting('remoteToken', tokenEl.value.trim());
+        refreshDashboardButton();
+      });
+    }
+    if (deviceNameEl) {
+      deviceNameEl.addEventListener('change', () => {
+        setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
+      });
+    }
+    channelEl.addEventListener('change', () => {
+      setSetting('remoteNotifyChannel', channelEl.value);
+      renderChannelFields();
+    });
+    if (urlInput) {
+      urlInput.addEventListener('change', () => {
+        setSetting('remoteNotifyUrl', urlInput.value.trim());
+      });
+    }
+    if (extraInput) {
+      extraInput.addEventListener('change', () => {
+        setSetting('remoteNotifyExtra', extraInput.value.trim());
+      });
+    }
+
+    if (alertLimitEl) alertLimitEl.addEventListener('change', () => setSetting('remoteAlertLimitReached', alertLimitEl.checked));
+    if (alertFaceEl) alertFaceEl.addEventListener('change', () => setSetting('remoteAlertFaceFailure', alertFaceEl.checked));
+    if (alertStuckEl) alertStuckEl.addEventListener('change', () => setSetting('remoteAlertVideoStuck', alertStuckEl.checked));
+    if (alertLessonEl) alertLessonEl.addEventListener('change', () => setSetting('remoteAlertLessonDone', alertLessonEl.checked));
+
+    if (reportMinEl) {
+      reportMinEl.addEventListener('change', () => {
+        const raw = Number(reportMinEl.value);
+        const clamped = Number.isFinite(raw)
+          ? Math.min(REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(raw)))
+          : REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN;
+        reportMinEl.value = String(clamped);
+        setSetting('remoteReportIntervalMin', clamped);
+      });
+    }
+
+    if (offlineMinEl) {
+      offlineMinEl.addEventListener('change', () => {
+        const raw = Number(offlineMinEl.value);
+        const clamped = Number.isFinite(raw)
+          ? Math.min(REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(raw)))
+          : REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN;
+        offlineMinEl.value = String(clamped);
+        setSetting('remoteOfflineThresholdMin', clamped);
+      });
+    }
+
+    if (testBtn) {
+      testBtn.addEventListener('click', async () => {
+        // Flush any unblurred input edits before testing
+        if (endpointEl) setSetting('remoteEndpoint', endpointEl.value.trim());
+        if (tokenEl) setSetting('remoteToken', tokenEl.value.trim());
+        if (deviceNameEl) setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
+        if (urlInput) setSetting('remoteNotifyUrl', urlInput.value.trim());
+        if (extraInput) setSetting('remoteNotifyExtra', extraInput.value.trim());
+        refreshDashboardButton();
+
+        testBtn.disabled = true;
+        setFeedback('正在发送测试推送…');
+        try {
+          const res = await sendTestNotification();
+          setFeedback(res.message, res.ok ? 'ok' : 'error');
+          appendLog(res.ok ? `远程监控测试成功：${res.message}` : `远程监控测试失败：${res.message}`);
+        } catch (e) {
+          setFeedback(`测试异常：${e?.message || e}`, 'error');
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+    }
+
+    if (dashboardBtn) {
+      dashboardBtn.addEventListener('click', () => {
+        const url = getRemoteDashboardUrl();
+        if (url) window.open(url, '_blank', 'noopener,noreferrer');
+      });
+    }
+
+    onRemoteStatusChange((st) => {
+      if (!badgeEl) return;
+      badgeEl.textContent = st.text || '未开启';
+      badgeEl.className = `bfw-remote-badge${st.state && st.state !== 'idle' ? ` is-${st.state}` : ''}`;
+    });
+
+    // Sync UI when settings change programmatically (e.g. ZIP import)
+    for (const key of [
+      'remoteMonitorEnabled',
+      'remoteEndpoint',
+      'remoteToken',
+      'remoteDeviceName',
+      'remoteNotifyChannel',
+      'remoteNotifyUrl',
+      'remoteNotifyExtra',
+      'remoteAlertLimitReached',
+      'remoteAlertFaceFailure',
+      'remoteAlertVideoStuck',
+      'remoteAlertLessonDone',
+      'remoteReportIntervalMin',
+      'remoteOfflineThresholdMin',
+    ]) {
+      onChange(key, syncInputsFromSettings);
+    }
+
+    syncInputsFromSettings();
   }
 
   /**
@@ -11458,6 +12701,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         studyLimitNodeCourseId: getSetting('studyLimitNodeCourseId', ''),
         studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
         disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
+        remoteMonitorEnabled: getSetting('remoteMonitorEnabled', false),
+        remoteEndpoint: getSetting('remoteEndpoint', ''),
+        remoteToken: getSetting('remoteToken', ''),
+        remoteDeviceName: getSetting('remoteDeviceName', ''),
+        remoteNotifyChannel: getSetting('remoteNotifyChannel', 'none'),
+        remoteNotifyUrl: getSetting('remoteNotifyUrl', ''),
+        remoteNotifyExtra: getSetting('remoteNotifyExtra', ''),
+        remoteAlertLimitReached: getSetting('remoteAlertLimitReached', true),
+        remoteAlertFaceFailure: getSetting('remoteAlertFaceFailure', true),
+        remoteAlertVideoStuck: getSetting('remoteAlertVideoStuck', true),
+        remoteAlertLessonDone: getSetting('remoteAlertLessonDone', true),
+        remoteReportIntervalMin: getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN),
+        remoteOfflineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
         dynamicWeight: getSetting('dynamicWeight', true),
       };
       zip.file('settings.json', JSON.stringify(settings));
@@ -11779,7 +13035,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const raw = await zip.file('settings.json').async('text');
         const data = JSON.parse(raw);
         let count = 0;
-        const boolKeys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
+        const boolKeys = [
+          'faceAutoClick',
+          'videoReplace',
+          'autoCompare',
+          'autoCourse',
+          'disableVisibilityCheck',
+          'dynamicWeight',
+          'remoteMonitorEnabled',
+          'remoteAlertLimitReached',
+          'remoteAlertFaceFailure',
+          'remoteAlertVideoStuck',
+          'remoteAlertLessonDone',
+        ];
         for (const key of boolKeys) {
           if (key in data && typeof data[key] === 'boolean') {
             setSetting(key, data[key]);
@@ -11800,7 +13068,37 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           setSetting('studyLimitMinutes', clamped);
           count++;
         }
-        for (const strKey of ['studyLimitNodeKey', 'studyLimitNodeCourseId', 'studyLimitNodeLabel']) {
+        if (typeof data.remoteNotifyChannel === 'string'
+            && ['none', 'bark', 'telegram', 'feishu', 'dingtalk', 'wecom', 'serverchan', 'webhook'].includes(data.remoteNotifyChannel)) {
+          setSetting('remoteNotifyChannel', data.remoteNotifyChannel);
+          count++;
+        }
+        if (typeof data.remoteReportIntervalMin === 'number' && Number.isFinite(data.remoteReportIntervalMin)) {
+          const clamped = Math.min(
+            REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN,
+            Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(data.remoteReportIntervalMin)),
+          );
+          setSetting('remoteReportIntervalMin', clamped);
+          count++;
+        }
+        if (typeof data.remoteOfflineThresholdMin === 'number' && Number.isFinite(data.remoteOfflineThresholdMin)) {
+          const clamped = Math.min(
+            REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN,
+            Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(data.remoteOfflineThresholdMin)),
+          );
+          setSetting('remoteOfflineThresholdMin', clamped);
+          count++;
+        }
+        for (const strKey of [
+          'studyLimitNodeKey',
+          'studyLimitNodeCourseId',
+          'studyLimitNodeLabel',
+          'remoteEndpoint',
+          'remoteToken',
+          'remoteDeviceName',
+          'remoteNotifyUrl',
+          'remoteNotifyExtra',
+        ]) {
           if (typeof data[strKey] === 'string') {
             setSetting(strKey, data[strKey]);
             count++;
@@ -13255,6 +14553,88 @@ https://github.com/nodeca/pako/blob/main/LICENSE
               <span class="bfw-toggle-slider"></span>
             </label>
           </div>
+
+          <div class="bfw-remote-box" id="bfw-remote-box">
+            <div class="bfw-remote-header">
+              <div class="bfw-remote-header-left" id="bfw-remote-header-toggle" title="点击展开/收起远程监控配置">
+                <span class="bfw-remote-title">${icons.send} 远程监控与推送</span>
+                <span class="bfw-remote-badge" id="bfw-remote-badge">未开启</span>
+              </div>
+              <div class="bfw-remote-header-right">
+                <button type="button" class="bfw-remote-expand-btn" id="bfw-remote-expand-btn" title="展开/收起配置">${icons.chevronDown}</button>
+                <label class="bfw-toggle">
+                  <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-remote-monitor" />
+                  <span class="bfw-toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="bfw-remote-body" id="bfw-remote-body">
+              <div class="bfw-remote-field">
+                <label for="bfw-remote-endpoint">Cloudflare Worker 中继地址（支持看板、离线告警与防跨域）</label>
+                <input type="url" class="bfw-remote-input" id="bfw-remote-endpoint" placeholder="https://your-worker.workers.dev（留空仅直连）" />
+              </div>
+              <div class="bfw-remote-grid-2">
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-token">访问密钥 Token</label>
+                  <input type="password" class="bfw-remote-input" id="bfw-remote-token" placeholder="可选，对应 MONITOR_TOKEN" />
+                </div>
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-device-name">设备名称</label>
+                  <input type="text" class="bfw-remote-input" id="bfw-remote-device-name" placeholder="如：宿舍电脑" maxlength="60" />
+                </div>
+              </div>
+              <div class="bfw-remote-field">
+                <label for="bfw-remote-channel">消息推送渠道</label>
+                <select class="bfw-remote-select" id="bfw-remote-channel">
+                  <option value="none">不推送（仅看板监控）</option>
+                  <option value="bark">Bark（iOS 推送）</option>
+                  <option value="telegram">Telegram Bot</option>
+                  <option value="feishu">飞书自定义机器人</option>
+                  <option value="dingtalk">钉钉自定义机器人</option>
+                  <option value="wecom">企业微信群机器人</option>
+                  <option value="serverchan">Server酱</option>
+                  <option value="webhook">自定义 Webhook (JSON)</option>
+                </select>
+              </div>
+              <div class="bfw-remote-field" id="bfw-remote-url-field" style="display: none;">
+                <label for="bfw-remote-notify-url" id="bfw-remote-url-label">推送地址</label>
+                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-url" placeholder="" />
+              </div>
+              <div class="bfw-remote-field" id="bfw-remote-extra-field" style="display: none;">
+                <label for="bfw-remote-notify-extra" id="bfw-remote-extra-label">附加参数</label>
+                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-extra" placeholder="" />
+              </div>
+              <div class="bfw-remote-checks">
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-limit" checked /> 达标/到节点停
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-face" checked /> 人脸验证失败
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-stuck" checked /> 卡住/页面离线
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-lesson" checked /> 每节完成通知
+                </label>
+              </div>
+              <div class="bfw-remote-grid-2">
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-report-min">定时汇报 (分钟, 0关)</label>
+                  <input type="number" class="bfw-remote-input" id="bfw-remote-report-min" min="0" max="240" step="5" value="30" />
+                </div>
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-offline-min">离线判定 (分钟)</label>
+                  <input type="number" class="bfw-remote-input" id="bfw-remote-offline-min" min="2" max="60" step="1" value="3" />
+                </div>
+              </div>
+              <div class="bfw-remote-actions">
+                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-test">${icons.send} 测试推送</button>
+                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-dashboard" disabled>打开看板</button>
+              </div>
+              <div class="bfw-remote-feedback" id="bfw-remote-feedback"></div>
+            </div>
+          </div>
         </div>
 
         <!-- Course Progress Section -->
@@ -13354,6 +14734,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {string} message - The log message text
    */
   function appendLog(message) {
+    recordMonitorLog(message);
     if (!panelEl) return;
     const logArea = panelEl.querySelector('#bfw-log-area');
     if (!logArea) return;
@@ -13377,11 +14758,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {string} [text] - Override status text
    */
   function setStatus(active, text) {
+    const resolved = text || (active ? '运行中 — 摄像头已替换' : '已停止');
+    updateMonitorStatusText(resolved);
     if (!panelEl) return;
     const dot = panelEl.querySelector('.bfw-status-dot');
     const label = panelEl.querySelector('.bfw-status-text');
     if (dot) dot.classList.toggle('inactive', !active);
-    if (label) label.textContent = text || (active ? '运行中 — 摄像头已替换' : '已停止');
+    if (label) label.textContent = resolved;
   }
 
   /**
@@ -14900,6 +16283,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     warn(`Retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} attempts). Stopping auto-processor.`);
     appendLog(`自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
     setStatus(false, '已停止 — 重试次数已达上限');
+    notifyFaceFailure(`人脸验证自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
     stopAutoProcessor();
   }
 
@@ -15149,6 +16533,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       warn(`Compare retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}). Stopping.`);
       appendLog(`对比重试次数已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
       setStatus(false, '已停止 — 对比重试次数已达上限');
+      notifyFaceFailure(`人脸对比重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
       transitionState('photo_taken'); // terminal state — blocks Watchdog and new sequences
       return true; // modal is present; caller should not start a new sequence
     }
@@ -15337,6 +16722,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         transitionState('photo_taken');
         appendLog('对比重试已达上限，已暂停 — 请手动操作');
         setStatus(false, '已暂停 — 对比重试已达上限');
+        notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
       }
       return true;
     }
@@ -15363,6 +16749,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         transitionState('photo_taken');
         appendLog('对比重试已达上限，已暂停 — 请手动操作');
         setStatus(false, '已暂停 — 对比重试已达上限');
+        notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
         return true;
       }
       // Keep compareAttempts — watchdog fires on transient stalls, not
@@ -15405,6 +16792,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       transitionState('photo_taken');
       appendLog('对比重试已达上限，已暂停 — 请手动操作');
       setStatus(false, '已暂停 — 对比重试已达上限');
+      notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
       return true;
     }
 
@@ -16553,6 +17941,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       },
     );
     updateStudyLimitUI(snapshot);
+    updateMonitorSnapshot({ limitSnapshot: snapshot });
   }
 
   function stopLimitTimer() {
@@ -16624,6 +18013,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     appendLog(`🎯 ${reasonText}，已暂停视频并关闭自动刷课与人脸验证`);
     setStatus(false, `已达目标 — ${reasonText}`);
     pushStudyLimitUI();
+    notifyLimitReached(reasonText);
   }
 
   /**
@@ -17125,6 +18515,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (resumeAttempts >= COURSE_CONFIG.MAX_RESUME_ATTEMPTS) {
           warn('Course: max resume attempts reached, giving up');
           appendLog('视频自动恢复失败，请手动播放');
+          notifyVideoStuck(`视频自动恢复播放失败（已重试 ${COURSE_CONFIG.MAX_RESUME_ATTEMPTS} 次），请手动播放`);
           return;
         }
 
@@ -17175,6 +18566,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     // Keep normalized course catalog and node picker dropdown in sync
     const catalog = refreshCourseCatalog(courseProgress.courseId);
+
+    // Keep remote monitor snapshot fresh and check for silent playback stalls
+    updateMonitorSnapshot({
+      courseId: courseProgress.courseId,
+      courseName: courseProgress.courseName,
+      currentChapter: courseProgress.currentChapter,
+      currentLesson: courseProgress.currentName,
+      completedLessons: courseProgress.completedLessons,
+      totalLessons: courseProgress.totalLessons,
+      curChapDone: courseProgress.curChapDone,
+      curChapLessons: courseProgress.curChapLessons,
+      remainingMinutes: courseProgress.remainingMinutes,
+      videoProgress: videoInfo.progress,
+      videoPaused: videoInfo.paused,
+    });
+    checkVideoStall(videoInfo);
 
     if (courseTransitioned && getSetting('studyLimitMode', 'none') === 'node') {
       if (getSetting('autoCourse', false)) {
@@ -17288,12 +18695,25 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       autoCourseEnabled: getSetting('autoCourse', false),
     });
 
+    updateMonitorSnapshot({
+      courseId: courseProgress.courseId,
+      courseName: courseProgress.courseName,
+      currentChapter: courseProgress.currentChapter,
+      currentLesson: courseProgress.currentName,
+      completedLessons: courseProgress.completedLessons,
+      totalLessons: courseProgress.totalLessons,
+      videoProgress: 100,
+      videoPaused: false,
+    });
+
     // Re-invalidate cache — platform may navigate to next lesson
     invalidateCourseCache();
 
     // Check study limit on video end
     if (!running || !getSetting('autoCourse', false)) return;
     const limitMode = getSetting('studyLimitMode', 'none');
+    let stoppedByLimit = false;
+    let limitHint = '';
 
     if (limitMode === 'lessons') {
       const now = Date.now();
@@ -17303,8 +18723,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (reached) {
           const targetLessons = getConfiguredLimitTarget('lessons');
           handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+          stoppedByLimit = true;
         } else if (state) {
-          appendLog(`刷课限额进度：已完成 ${state.completedLessons}/${state.target} 节`);
+          limitHint = `已完成 ${state.completedLessons}/${state.target} 节`;
+          appendLog(`刷课限额进度：${limitHint}`);
           pushStudyLimitUI(100);
         }
       }
@@ -17312,9 +18734,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const { reached, reason } = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
       if (reached) {
         handleLimitReached(reason || '已刷完目标节点');
+        stoppedByLimit = true;
       } else {
         pushStudyLimitUI(100);
       }
+    }
+
+    // Send per-lesson completion notification unless a limit-reached alert already fired
+    if (!stoppedByLimit) {
+      notifyLessonCompleted(courseProgress.currentName || '当前课时', limitHint);
     }
   }
 
@@ -17502,8 +18930,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       });
     }
 
-    // Initial progress push
+    // Initial progress push & start remote monitor
     pushProgress();
+    startRemoteMonitor();
   }
 
   // ---------------------------------------------------------------------------

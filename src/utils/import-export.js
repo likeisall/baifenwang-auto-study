@@ -20,7 +20,7 @@
  */
 
 import JSZip from 'jszip';
-import { SCRIPT_VERSION, PROGRESS_TRACKER_KEY, IMAGE_POOL_CONFIG, IMPORT_EXPORT_CONFIG, STUDY_LIMIT_CONFIG } from '../config.js';
+import { SCRIPT_VERSION, PROGRESS_TRACKER_KEY, IMAGE_POOL_CONFIG, IMPORT_EXPORT_CONFIG, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from '../config.js';
 import { getSetting, setSetting } from '../settings.js';
 import { getProgressData, clearAllProgress, reloadProgress } from '../utils/progress-tracker.js';
 import {
@@ -153,6 +153,19 @@ export async function buildBackupBlob(sections, onProgress) {
       studyLimitNodeCourseId: getSetting('studyLimitNodeCourseId', ''),
       studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
       disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
+      remoteMonitorEnabled: getSetting('remoteMonitorEnabled', false),
+      remoteEndpoint: getSetting('remoteEndpoint', ''),
+      remoteToken: getSetting('remoteToken', ''),
+      remoteDeviceName: getSetting('remoteDeviceName', ''),
+      remoteNotifyChannel: getSetting('remoteNotifyChannel', 'none'),
+      remoteNotifyUrl: getSetting('remoteNotifyUrl', ''),
+      remoteNotifyExtra: getSetting('remoteNotifyExtra', ''),
+      remoteAlertLimitReached: getSetting('remoteAlertLimitReached', true),
+      remoteAlertFaceFailure: getSetting('remoteAlertFaceFailure', true),
+      remoteAlertVideoStuck: getSetting('remoteAlertVideoStuck', true),
+      remoteAlertLessonDone: getSetting('remoteAlertLessonDone', true),
+      remoteReportIntervalMin: getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN),
+      remoteOfflineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
       dynamicWeight: getSetting('dynamicWeight', true),
     };
     zip.file('settings.json', JSON.stringify(settings));
@@ -474,7 +487,19 @@ export async function executeImport(zip, sections, strategies, onProgress) {
       const raw = await zip.file('settings.json').async('text');
       const data = JSON.parse(raw);
       let count = 0;
-      const boolKeys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
+      const boolKeys = [
+        'faceAutoClick',
+        'videoReplace',
+        'autoCompare',
+        'autoCourse',
+        'disableVisibilityCheck',
+        'dynamicWeight',
+        'remoteMonitorEnabled',
+        'remoteAlertLimitReached',
+        'remoteAlertFaceFailure',
+        'remoteAlertVideoStuck',
+        'remoteAlertLessonDone',
+      ];
       for (const key of boolKeys) {
         if (key in data && typeof data[key] === 'boolean') {
           setSetting(key, data[key]);
@@ -495,7 +520,37 @@ export async function executeImport(zip, sections, strategies, onProgress) {
         setSetting('studyLimitMinutes', clamped);
         count++;
       }
-      for (const strKey of ['studyLimitNodeKey', 'studyLimitNodeCourseId', 'studyLimitNodeLabel']) {
+      if (typeof data.remoteNotifyChannel === 'string'
+          && ['none', 'bark', 'telegram', 'feishu', 'dingtalk', 'wecom', 'serverchan', 'webhook'].includes(data.remoteNotifyChannel)) {
+        setSetting('remoteNotifyChannel', data.remoteNotifyChannel);
+        count++;
+      }
+      if (typeof data.remoteReportIntervalMin === 'number' && Number.isFinite(data.remoteReportIntervalMin)) {
+        const clamped = Math.min(
+          REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN,
+          Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(data.remoteReportIntervalMin)),
+        );
+        setSetting('remoteReportIntervalMin', clamped);
+        count++;
+      }
+      if (typeof data.remoteOfflineThresholdMin === 'number' && Number.isFinite(data.remoteOfflineThresholdMin)) {
+        const clamped = Math.min(
+          REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN,
+          Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(data.remoteOfflineThresholdMin)),
+        );
+        setSetting('remoteOfflineThresholdMin', clamped);
+        count++;
+      }
+      for (const strKey of [
+        'studyLimitNodeKey',
+        'studyLimitNodeCourseId',
+        'studyLimitNodeLabel',
+        'remoteEndpoint',
+        'remoteToken',
+        'remoteDeviceName',
+        'remoteNotifyUrl',
+        'remoteNotifyExtra',
+      ]) {
         if (typeof data[strKey] === 'string') {
           setSetting(strKey, data[strKey]);
           count++;
