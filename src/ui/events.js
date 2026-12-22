@@ -6,9 +6,20 @@ import { addImages, removeImage, clearPool, poolSize, poolCapacity, addImageFrom
 import { findVideoElement, captureFrame, isFrameUseful } from '../utils/video-capture.js';
 import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG } from '../config.js';
 import { getSetting, setSetting, onChange } from '../settings.js';
-import { normalizeLimitValue } from '../utils/study-limit.js';
+import { normalizeLimitValue, formatTargetNodeLabel } from '../utils/study-limit.js';
 import { icons } from './icons.js';
-import { refreshPoolUI, appendLog, setStatus, hideStatsPopup, showExportModal, showImportModal, closeIEModal } from './builder.js';
+import {
+  refreshPoolUI,
+  appendLog,
+  setStatus,
+  hideStatsPopup,
+  showExportModal,
+  showImportModal,
+  closeIEModal,
+  getLatestCourseCatalog,
+  syncStudyLimitNodeSelection,
+  flushPendingNodeSelectRefresh,
+} from './builder.js';
 import { openFacePreview } from './face-preview.js';
 
 // ---------------------------------------------------------------------------
@@ -195,23 +206,45 @@ export function bindSettings(panel) {
     }
   });
 
-  // ---- Study limit controls (none / lessons / minutes) ----
+  // ---- Study limit controls (none / lessons / minutes / node) ----
   bindStudyLimit(panel);
 }
 
 /**
- * Bind study limit mode selector, numeric input, quick presets, and reset button.
+ * Bind study limit mode selector, numeric input, quick presets, node picker, and reset button.
  * @param {HTMLElement} panel
  */
 function bindStudyLimit(panel) {
   const segBtns = panel.querySelectorAll('.bfw-limit-seg-btn');
   const configEl = panel.querySelector('#bfw-limit-config');
+  const nodeConfigEl = panel.querySelector('#bfw-limit-node-config');
+  const nodeSelectEl = panel.querySelector('#bfw-limit-node-select');
+  const quickBtns = panel.querySelectorAll('.bfw-limit-quick-btn');
   const inputEl = panel.querySelector('#bfw-limit-value');
   const unitEl = panel.querySelector('#bfw-limit-unit');
   const presetsEl = panel.querySelector('#bfw-limit-presets');
   const resetBtn = panel.querySelector('#bfw-limit-reset');
 
   if (!segBtns.length || !configEl || !inputEl || !unitEl || !presetsEl) return;
+
+  function applySelectedNode(nodeKey) {
+    if (!nodeKey) {
+      setSetting('studyLimitNodeCourseId', '');
+      setSetting('studyLimitNodeLabel', '');
+      setSetting('studyLimitNodeKey', '');
+      return;
+    }
+
+    const catalog = getLatestCourseCatalog();
+    const targetNode = catalog?.byKey?.get(nodeKey) || null;
+    const courseId = catalog?.courseId || '';
+    const label = targetNode ? formatTargetNodeLabel(targetNode) : getSetting('studyLimitNodeLabel', '');
+
+    // Persist courseId & label before nodeKey so studyLimitNodeKey listeners see fresh metadata
+    setSetting('studyLimitNodeCourseId', courseId);
+    setSetting('studyLimitNodeLabel', label);
+    setSetting('studyLimitNodeKey', nodeKey);
+  }
 
   function renderLimitControls() {
     const mode = getSetting('studyLimitMode', 'none');
@@ -221,9 +254,18 @@ function bindStudyLimit(panel) {
 
     if (mode === 'none') {
       configEl.style.display = 'none';
+      if (nodeConfigEl) nodeConfigEl.style.display = 'none';
       return;
     }
 
+    if (mode === 'node') {
+      configEl.style.display = 'none';
+      if (nodeConfigEl) nodeConfigEl.style.display = '';
+      syncStudyLimitNodeSelection();
+      return;
+    }
+
+    if (nodeConfigEl) nodeConfigEl.style.display = 'none';
     configEl.style.display = '';
     const isLessons = mode === 'lessons';
     const currentVal = normalizeLimitValue(
@@ -265,8 +307,40 @@ function bindStudyLimit(panel) {
   segBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextMode = btn.dataset.limitMode;
-      if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes') {
+      if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes' || nextMode === 'node') {
         setSetting('studyLimitMode', nextMode);
+      }
+    });
+  });
+
+  if (nodeSelectEl) {
+    nodeSelectEl.addEventListener('change', () => {
+      applySelectedNode(nodeSelectEl.value);
+    });
+    nodeSelectEl.addEventListener('blur', () => {
+      flushPendingNodeSelectRefresh();
+    });
+  }
+
+  quickBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const catalog = getLatestCourseCatalog();
+      if (!catalog) return;
+      const curLesson = catalog.currentLesson;
+      const curChapter = catalog.currentChapter;
+      const kind = btn.dataset.quickNode;
+
+      let targetKey = '';
+      if (kind === 'current-lesson' && curLesson) {
+        targetKey = curLesson.key;
+      } else if (kind === 'current-chapter' && curChapter) {
+        targetKey = curChapter.key;
+      } else if (kind === 'next-lesson' && curLesson && curLesson.globalIndex + 1 < catalog.flatLessons.length) {
+        targetKey = catalog.flatLessons[curLesson.globalIndex + 1].key;
+      }
+
+      if (targetKey) {
+        applySelectedNode(targetKey);
       }
     });
   });
@@ -290,6 +364,8 @@ function bindStudyLimit(panel) {
   onChange('studyLimitMode', renderLimitControls);
   onChange('studyLimitLessons', renderLimitControls);
   onChange('studyLimitMinutes', renderLimitControls);
+  onChange('studyLimitNodeKey', renderLimitControls);
+  onChange('studyLimitNodeCourseId', renderLimitControls);
 
   renderLimitControls();
 }

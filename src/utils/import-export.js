@@ -149,6 +149,9 @@ export async function buildBackupBlob(sections, onProgress) {
       studyLimitMode: getSetting('studyLimitMode', 'none'),
       studyLimitLessons: getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS),
       studyLimitMinutes: getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES),
+      studyLimitNodeKey: getSetting('studyLimitNodeKey', ''),
+      studyLimitNodeCourseId: getSetting('studyLimitNodeCourseId', ''),
+      studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
       disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
       dynamicWeight: getSetting('dynamicWeight', true),
     };
@@ -478,7 +481,7 @@ export async function executeImport(zip, sections, strategies, onProgress) {
           count++;
         }
       }
-      if (typeof data.studyLimitMode === 'string' && ['none', 'lessons', 'minutes'].includes(data.studyLimitMode)) {
+      if (typeof data.studyLimitMode === 'string' && ['none', 'lessons', 'minutes', 'node'].includes(data.studyLimitMode)) {
         setSetting('studyLimitMode', data.studyLimitMode);
         count++;
       }
@@ -491,6 +494,12 @@ export async function executeImport(zip, sections, strategies, onProgress) {
         const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
         setSetting('studyLimitMinutes', clamped);
         count++;
+      }
+      for (const strKey of ['studyLimitNodeKey', 'studyLimitNodeCourseId', 'studyLimitNodeLabel']) {
+        if (typeof data[strKey] === 'string') {
+          setSetting(strKey, data[strKey]);
+          count++;
+        }
       }
       results.settings = { imported: count };
       onProgress?.('settings', 100, `已导入 ${count} 项设置`);

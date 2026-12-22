@@ -20,6 +20,7 @@ import { clearAllProgress } from '../utils/progress-tracker.js';
 import { checkPageVersion } from '../utils/version-checker.js';
 import { checkForUpdate, invalidateUpdateCache, ignoreVersion, clearIgnoredVersion } from '../utils/update-checker.js';
 import { estimateExportSize, formatSize, buildBackupBlob, parseBackupFile, buildSummary, executeImport } from '../utils/import-export.js';
+import { getSetting } from '../settings.js';
 
 let panelEl = null;
 
@@ -32,6 +33,23 @@ let courseProgressData = {
   videoProgress: 0, videoPaused: true,
   autoCourseEnabled: false,
 };
+
+/** Latest normalized course catalog (written by course-processor, read by node picker). */
+let latestCourseCatalog = null;
+
+/** Signature of last rendered <select> options to avoid unnecessary DOM rebuilds. */
+let lastNodeSelectSignature = '';
+
+/** Deferred rebuild flag when catalog changes while the <select> has focus. */
+let pendingNodeSelectRebuild = false;
+
+/**
+ * Return the latest normalized course catalog (or null if not yet loaded).
+ * @returns {import('../utils/study-limit.js').CourseCatalog|null}
+ */
+export function getLatestCourseCatalog() {
+  return latestCourseCatalog;
+}
 
 /**
  * Update the course progress display in the panel.
@@ -51,7 +69,7 @@ export function updateCourseProgress(data) {
 /**
  * Update the study-limit progress/status block inside the panel.
  * @param {{
- *   mode: 'none'|'lessons'|'minutes',
+ *   mode: 'none'|'lessons'|'minutes'|'node',
  *   active: boolean,
  *   reached: boolean,
  *   pct: number,
@@ -83,6 +101,153 @@ export function updateStudyLimitUI(snapshot) {
 
   const resetBtn = panelEl.querySelector('#bfw-limit-reset');
   if (resetBtn) resetBtn.style.display = snapshot.canReset ? '' : 'none';
+}
+
+/**
+ * Sync the selected value and quick-pick button states of the node picker
+ * without rebuilding <option> nodes.
+ */
+export function syncStudyLimitNodeSelection() {
+  if (!panelEl) return;
+  const selectEl = panelEl.querySelector('#bfw-limit-node-select');
+  const catalog = latestCourseCatalog;
+  const savedKey = getSetting('studyLimitNodeKey', '');
+  const savedCourseId = getSetting('studyLimitNodeCourseId', '');
+  const effectiveKey = (!catalog || !savedCourseId || savedCourseId === catalog.courseId)
+    ? savedKey
+    : '';
+
+  if (selectEl) {
+    const hasOption = effectiveKey
+      ? Array.from(selectEl.options).some((opt) => opt.value === effectiveKey)
+      : false;
+    selectEl.value = hasOption ? effectiveKey : '';
+  }
+
+  // Update quick-pick chips (本节结束 / 本章结束 / 下一节)
+  const quickBtns = panelEl.querySelectorAll('.bfw-limit-quick-btn');
+  if (!quickBtns.length) return;
+
+  const curLesson = catalog?.currentLesson || null;
+  const curChapter = catalog?.currentChapter || null;
+  const nextLesson = (catalog && curLesson && curLesson.globalIndex + 1 < catalog.flatLessons.length)
+    ? catalog.flatLessons[curLesson.globalIndex + 1]
+    : null;
+
+  quickBtns.forEach((btn) => {
+    const kind = btn.dataset.quickNode;
+    let targetKey = '';
+    let targetName = '';
+    if (kind === 'current-lesson' && curLesson) {
+      targetKey = curLesson.key;
+      targetName = curLesson.name;
+    } else if (kind === 'current-chapter' && curChapter) {
+      targetKey = curChapter.key;
+      targetName = curChapter.name;
+    } else if (kind === 'next-lesson' && nextLesson) {
+      targetKey = nextLesson.key;
+      targetName = nextLesson.name;
+    }
+
+    btn.disabled = !targetKey;
+    btn.classList.toggle('active', Boolean(targetKey && effectiveKey === targetKey));
+    btn.title = targetKey ? `刷完「${targetName}」后停止` : '当前不可用';
+  });
+}
+
+/**
+ * Rebuild the chapter/lesson <select> options from the latest course catalog.
+ * Skips DOM rebuilds if the catalog signature hasn't changed, and defers
+ * while the <select> is focused so an open native dropdown is never dismissed.
+ *
+ * @param {import('../utils/study-limit.js').CourseCatalog|null} catalog
+ * @param {boolean} [force=false]
+ */
+export function updateStudyLimitNodes(catalog, force = false) {
+  latestCourseCatalog = catalog || null;
+  if (!panelEl) return;
+
+  const selectEl = panelEl.querySelector('#bfw-limit-node-select');
+  if (!selectEl) return;
+
+  const savedKey = getSetting('studyLimitNodeKey', '');
+  const savedCourseId = getSetting('studyLimitNodeCourseId', '');
+  const savedLabel = getSetting('studyLimitNodeLabel', '');
+  const nextSig = catalog
+    ? catalog.signature
+    : `EMPTY|${savedKey}|${savedCourseId}|${savedLabel}`;
+
+  if (!force && nextSig === lastNodeSelectSignature) {
+    syncStudyLimitNodeSelection();
+    return;
+  }
+
+  if (!force && document.activeElement === selectEl) {
+    pendingNodeSelectRebuild = true;
+    return;
+  }
+
+  pendingNodeSelectRebuild = false;
+  lastNodeSelectSignature = nextSig;
+  selectEl.textContent = '';
+
+  if (!catalog || catalog.chapters.length === 0) {
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '等待课程目录加载…';
+    selectEl.appendChild(placeholder);
+
+    if (savedKey) {
+      const savedOpt = document.createElement('option');
+      savedOpt.value = savedKey;
+      savedOpt.textContent = savedLabel ? `已选：${savedLabel}` : '已保存目标节点（加载中…）';
+      selectEl.appendChild(savedOpt);
+    }
+    syncStudyLimitNodeSelection();
+    return;
+  }
+
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '-- 请选择刷完后停止的章/节 --';
+  selectEl.appendChild(placeholder);
+
+  for (const ch of catalog.chapters) {
+    if (ch.lessons.length === 0) continue;
+
+    const group = document.createElement('optgroup');
+    group.label = `${ch.name} (${ch.completedLessons}/${ch.totalLessons})`;
+
+    // Whole-chapter target option
+    const chapOpt = document.createElement('option');
+    chapOpt.value = ch.key;
+    chapOpt.textContent = `[整章] ${ch.name} (${ch.completedLessons}/${ch.totalLessons})${ch.completed ? ' ✓' : ''}`;
+    group.appendChild(chapOpt);
+
+    // Individual lesson options
+    for (const les of ch.lessons) {
+      const lesOpt = document.createElement('option');
+      lesOpt.value = les.key;
+      const mark = les.isCurrent ? '▶' : (les.completed ? '✓' : '○');
+      const rateSuffix = (!les.completed && les.studyRate > 0)
+        ? ` (${Math.round(les.studyRate)}%)`
+        : '';
+      lesOpt.textContent = `  ${mark} ${les.name}${rateSuffix}`;
+      group.appendChild(lesOpt);
+    }
+
+    selectEl.appendChild(group);
+  }
+
+  syncStudyLimitNodeSelection();
+}
+
+/**
+ * Flush any deferred node-select rebuild after the dropdown loses focus.
+ */
+export function flushPendingNodeSelectRefresh() {
+  if (!pendingNodeSelectRebuild) return;
+  updateStudyLimitNodes(latestCourseCatalog, true);
 }
 
 /** Cached last-written DOM values — avoids redundant DOM mutations. */
@@ -1001,6 +1166,7 @@ function createPanelDOM() {
                 <button type="button" class="bfw-limit-seg-btn active" data-limit-mode="none">不限</button>
                 <button type="button" class="bfw-limit-seg-btn" data-limit-mode="lessons">按节数</button>
                 <button type="button" class="bfw-limit-seg-btn" data-limit-mode="minutes">按时长</button>
+                <button type="button" class="bfw-limit-seg-btn" data-limit-mode="node">到节点</button>
               </div>
             </div>
             <div class="bfw-limit-config" id="bfw-limit-config" style="display: none;">
@@ -1010,6 +1176,18 @@ function createPanelDOM() {
                 <span class="bfw-limit-unit" id="bfw-limit-unit">节</span>
               </div>
               <div class="bfw-limit-presets" id="bfw-limit-presets"></div>
+            </div>
+            <div class="bfw-limit-node-config" id="bfw-limit-node-config" style="display: none;">
+              <div class="bfw-limit-node-quick" id="bfw-limit-node-quick">
+                <span class="bfw-limit-input-prefix">快捷选点</span>
+                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-lesson" disabled>本节结束</button>
+                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-chapter" disabled>本章结束</button>
+                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="next-lesson" disabled>下一节</button>
+              </div>
+              <select class="bfw-limit-node-select" id="bfw-limit-node-select" aria-label="选择刷完后停止的章节或课时">
+                <option value="">等待课程目录加载…</option>
+              </select>
+              <div class="bfw-limit-node-hint">刷完所选章节或课时后自动暂停视频并关闭自动刷课</div>
             </div>
             <div class="bfw-limit-progress" id="bfw-limit-progress" style="display: none;">
               <div class="bfw-limit-progress-head">

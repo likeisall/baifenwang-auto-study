@@ -3076,6 +3076,7 @@ export const STYLES = `
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
@@ -3109,11 +3110,12 @@ export const STYLES = `
     border: none;
     color: #a6adc8;
     font-size: 10px;
-    padding: 3px 7px;
-    border-radius: 4px;
+    padding: 3px 6px;
+    border-radius: 3px;
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
     line-height: 1.2;
+    white-space: nowrap;
   }
 
   .bfw-limit-seg-btn:hover {
@@ -3126,10 +3128,66 @@ export const STYLES = `
     font-weight: 600;
   }
 
-  .bfw-limit-config {
+  .bfw-limit-config,
+  .bfw-limit-node-config {
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .bfw-limit-node-quick {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
+  .bfw-limit-quick-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .bfw-limit-quick-btn:disabled:hover {
+    background: #313244;
+    color: #bac2de;
+  }
+
+  .bfw-limit-node-select {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 11px;
+    line-height: 1.3;
+    outline: none;
+    cursor: pointer;
+    text-overflow: ellipsis;
+  }
+
+  .bfw-limit-node-select:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-node-select optgroup {
+    background: #1e1e2e;
+    color: #89b4fa;
+    font-weight: 600;
+  }
+
+  .bfw-limit-node-select option {
+    background: #181825;
+    color: #cdd6f4;
+    font-weight: 400;
+  }
+
+  .bfw-limit-node-hint {
+    font-size: 10px;
+    color: #7f849c;
+    line-height: 1.3;
   }
 
   .bfw-limit-input-row {
