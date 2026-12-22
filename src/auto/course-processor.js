@@ -17,12 +17,21 @@
  *   → face verification popup (handled by processor.js) → next course loads → repeat
  */
 
-import { COURSE_CONFIG, jitterMs, jitterMsFloor } from '../config.js';
-import { getSetting, onChange } from '../settings.js';
+import { COURSE_CONFIG, STUDY_LIMIT_CONFIG, jitterMs, jitterMsFloor } from '../config.js';
+import { getSetting, setSetting, onChange } from '../settings.js';
 import { info, debug, warn } from '../utils/logger.js';
-import { appendLog, setStatus, updateCourseProgress } from '../ui/builder.js';
+import { appendLog, setStatus, updateCourseProgress, updateStudyLimitUI } from '../ui/builder.js';
 import { startSession, updateSession, endSession, getProgressData } from '../utils/progress-tracker.js';
 import { resetNoRepeatState } from '../pool/image-pool.js';
+import {
+  initOrResumeLimit,
+  tickLimitTime,
+  recordCompletedLessons,
+  updateLimitConfig,
+  resetLimitState,
+  buildLimitSnapshot,
+  normalizeLimitValue,
+} from '../utils/study-limit.js';
 
 // ---------------------------------------------------------------------------
 // DOM Selectors
@@ -87,6 +96,145 @@ let currentSessionId = null;
 
 /** @type {string|null} Current course ID being tracked */
 let currentCourseId = null;
+
+// ---- Study limit runtime helpers ----
+
+/** @type {number} setInterval handle for 1-second timed-limit countdown */
+let limitTimer = 0;
+
+/** @type {string|null} Summary shown after a limit target is reached */
+let lastLimitReachedSummary = null;
+
+/** @type {boolean} Guard to avoid overwriting limit-reached status in onChange */
+let stoppingByLimit = false;
+
+/** @type {number} Timestamp of last lesson counted via onVideoEnded (dedup window) */
+let lastEndedCountAt = 0;
+
+/** @type {number|null} Last observed React completedLessons for currentCourseId */
+let lastReactCompletedLessons = null;
+
+/** @type {boolean} Whether the bfw:reset-study-limit listener is registered */
+let resetLimitListenerBound = false;
+
+function getConfiguredLimitTarget(mode) {
+  return mode === 'lessons'
+    ? normalizeLimitValue('lessons', getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS))
+    : normalizeLimitValue('minutes', getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES));
+}
+
+function pushStudyLimitUI() {
+  const mode = getSetting('studyLimitMode', 'none');
+  const lessonsTarget = getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS);
+  const minutesTarget = getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES);
+  const autoCourseEnabled = getSetting('autoCourse', false);
+  const snapshot = buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCourseEnabled, lastLimitReachedSummary);
+  updateStudyLimitUI(snapshot);
+}
+
+function stopLimitTimer() {
+  if (limitTimer) {
+    clearInterval(limitTimer);
+    limitTimer = 0;
+  }
+}
+
+function startLimitTimerIfNeeded() {
+  stopLimitTimer();
+  const mode = getSetting('studyLimitMode', 'none');
+  if (!running || !getSetting('autoCourse', false) || mode !== 'minutes') return;
+
+  limitTimer = setInterval(() => {
+    if (!running || !getSetting('autoCourse', false)) {
+      stopLimitTimer();
+      return;
+    }
+    const { reached } = tickLimitTime();
+    if (reached) {
+      const targetMin = getConfiguredLimitTarget('minutes');
+      handleLimitReached(`已达时长目标（${targetMin} 分钟）`);
+    } else {
+      pushStudyLimitUI();
+    }
+  }, 1000);
+}
+
+/**
+ * Pause video and turn off autoCourse + faceAutoClick when the study limit is met.
+ * @param {string} reasonText
+ */
+function handleLimitReached(reasonText) {
+  if (stoppingByLimit) return;
+  stoppingByLimit = true;
+
+  stopLimitTimer();
+  clearTimeout(playRetryTimer);
+  playRetryTimer = 0;
+  clearTimeout(stuckTimer);
+  stuckTimer = 0;
+  resumeAttempts = 0;
+
+  // Pause active video immediately
+  if (videoEl && !videoEl.paused) {
+    try {
+      videoEl.pause();
+    } catch (e) {
+      warn('Course: failed to pause video on limit reached:', e);
+    }
+  }
+
+  resetLimitState();
+  lastLimitReachedSummary = reasonText;
+
+  try {
+    setSetting('autoCourse', false);
+    setSetting('faceAutoClick', false);
+  } finally {
+    stoppingByLimit = false;
+  }
+
+  info(`Course: study limit reached — ${reasonText}`);
+  appendLog(`🎯 ${reasonText}，已暂停视频并关闭自动刷课与人脸验证`);
+  setStatus(false, `已达目标 — ${reasonText}`);
+  pushStudyLimitUI();
+}
+
+/**
+ * Initialize or resume the study limit run when autoCourse is active.
+ */
+function activateStudyLimitRun() {
+  const mode = getSetting('studyLimitMode', 'none');
+  lastLimitReachedSummary = null;
+
+  if (mode === 'none') {
+    stopLimitTimer();
+    resetLimitState();
+    pushStudyLimitUI();
+    return;
+  }
+
+  const targetVal = getConfiguredLimitTarget(mode);
+  const { resumed, reached } = initOrResumeLimit(mode, targetVal);
+
+  if (reached) {
+    const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+    handleLimitReached(label);
+    return;
+  }
+
+  if (mode === 'lessons') {
+    appendLog(resumed
+      ? `刷课限额已续计：目标 ${targetVal} 节课`
+      : `刷课限额已启动：目标 ${targetVal} 节课`);
+  } else {
+    appendLog(resumed
+      ? `刷课限额已续计：目标 ${targetVal} 分钟`
+      : `刷课限额已启动：目标 ${targetVal} 分钟`);
+  }
+
+  startLimitTimerIfNeeded();
+  pushStudyLimitUI();
+}
 
 // ---------------------------------------------------------------------------
 // React Fiber helpers — read course data from component state
@@ -532,7 +680,9 @@ function scheduleStuckCheck() {
       appendLog(`视频暂停超过 ${COURSE_CONFIG.STUCK_THRESHOLD_S} 秒，自动恢复播放 (${resumeAttempts}/${COURSE_CONFIG.MAX_RESUME_ATTEMPTS})`);
 
       try {
-        videoEl.play();
+        Promise.resolve(videoEl.play()).catch((e) => {
+          warn('Course: auto-resume play() rejected:', e);
+        });
       } catch (e) {
         warn('Course: auto-resume play() failed:', e);
       }
@@ -563,6 +713,27 @@ function pushProgress() {
     debug(`Course: transition detected "${currentCourseId}" → "${courseProgress.courseId}" — resetting no-repeat state`);
     resetNoRepeatState();
     currentCourseId = courseProgress.courseId;
+    lastReactCompletedLessons = courseProgress.totalLessons > 0 ? courseProgress.completedLessons : null;
+  }
+
+  // Fallback lesson counter for study limit when platform advances without firing video `ended`
+  if (courseProgress.totalLessons > 0) {
+    if (lastReactCompletedLessons !== null
+        && courseProgress.completedLessons > lastReactCompletedLessons
+        && getSetting('autoCourse', false)
+        && getSetting('studyLimitMode', 'none') === 'lessons'
+        && Date.now() - lastEndedCountAt > 5000) {
+      const delta = courseProgress.completedLessons - lastReactCompletedLessons;
+      const { reached } = recordCompletedLessons(delta);
+      if (reached) {
+        const targetLessons = getConfiguredLimitTarget('lessons');
+        lastReactCompletedLessons = courseProgress.completedLessons;
+        handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+        return;
+      }
+      pushStudyLimitUI();
+    }
+    lastReactCompletedLessons = courseProgress.completedLessons;
   }
 
   updateCourseProgress({
@@ -582,8 +753,14 @@ function pushProgress() {
 // Video event handlers
 // ---------------------------------------------------------------------------
 
+/** Throttle timestamp for high-frequency video timeupdate events (~4-5/sec). */
+let lastTimeUpdateAt = 0;
+
 function onTimeUpdate() {
   if (!videoEl) return;
+  const now = Date.now();
+  if (now - lastTimeUpdateAt < 1000) return;
+  lastTimeUpdateAt = now;
   pushProgress();
 }
 
@@ -613,6 +790,22 @@ function onVideoEnded() {
 
   // Re-invalidate cache — platform may navigate to next lesson
   invalidateCourseCache();
+
+  // Count completed lesson towards study limit if active
+  if (running && getSetting('autoCourse', false) && getSetting('studyLimitMode', 'none') === 'lessons') {
+    const now = Date.now();
+    if (now - lastEndedCountAt > 3000) {
+      lastEndedCountAt = now;
+      const { reached, state } = recordCompletedLessons(1);
+      if (reached) {
+        const targetLessons = getConfiguredLimitTarget('lessons');
+        handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+      } else if (state) {
+        appendLog(`刷课限额进度：已完成 ${state.completedLessons}/${state.target} 节`);
+        pushStudyLimitUI();
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -632,12 +825,17 @@ function startDirectoryObserver() {
     return;
   }
 
+  let dirDebounceTimer = 0;
   dirObserver = new MutationObserver(() => {
-    invalidateCourseCache();
-    pushProgress();
+    clearTimeout(dirDebounceTimer);
+    dirDebounceTimer = setTimeout(() => {
+      if (!running) return;
+      invalidateCourseCache();
+      pushProgress();
+    }, 200);
   });
 
-  dirObserver.observe(listContainer, { childList: true, subtree: true, attributes: true });
+  dirObserver.observe(listContainer, { childList: true, subtree: true });
   dirObservedEl = listContainer;
   debug('Course: directory observer started');
 }
@@ -773,6 +971,25 @@ export function startCourseMonitor() {
   if (getSetting('autoCourse', false)) {
     startPlayRetry();
     setStatus(true, '运行中 — 自动刷课已启用');
+    activateStudyLimitRun();
+  } else {
+    pushStudyLimitUI();
+  }
+
+  if (!resetLimitListenerBound) {
+    resetLimitListenerBound = true;
+    document.addEventListener('bfw:reset-study-limit', () => {
+      if (!getSetting('autoCourse', false)) {
+        resetLimitState();
+        lastLimitReachedSummary = null;
+        pushStudyLimitUI();
+        return;
+      }
+      resetLimitState();
+      lastLimitReachedSummary = null;
+      activateStudyLimitRun();
+      appendLog('已重置本次刷课限额计数');
+    });
   }
 
   // Initial progress push
@@ -794,6 +1011,7 @@ export async function stopCourseMonitor() {
   playRetryTimer = 0;
   clearTimeout(stuckTimer);
   stuckTimer = 0;
+  stopLimitTimer();
 
   if (dirObserver) {
     dirObserver.disconnect();
@@ -842,23 +1060,53 @@ export function isCourseActive() {
 
 onChange('autoCourse', (enabled) => {
   if (enabled) {
+    lastLimitReachedSummary = null;
     if (!running) {
       startCourseMonitor();
     } else {
       startPlayRetry();
       setStatus(true, '运行中 — 自动刷课已启用');
       appendLog('自动刷课已启用');
+      activateStudyLimitRun();
     }
   } else {
-    if (running) {
-      clearTimeout(playRetryTimer);
-      playRetryTimer = 0;
-      clearTimeout(stuckTimer);
-      stuckTimer = 0;
-      resumeAttempts = 0;
+    stopLimitTimer();
+    if (!stoppingByLimit) {
+      // Manual turn-off resets current run progress so next enable starts fresh
+      resetLimitState();
+      lastLimitReachedSummary = null;
+      if (running) {
+        clearTimeout(playRetryTimer);
+        playRetryTimer = 0;
+        clearTimeout(stuckTimer);
+        stuckTimer = 0;
+        resumeAttempts = 0;
 
-      setStatus(true, '运行中 — 课程监控 (自动刷课已关闭)');
-      appendLog('自动刷课已关闭 — 仅监控进度');
+        setStatus(true, '运行中 — 课程监控 (自动刷课已关闭)');
+        appendLog('自动刷课已关闭 — 仅监控进度');
+      }
+      pushStudyLimitUI();
     }
   }
 });
+
+function onStudyLimitSettingChange() {
+  lastLimitReachedSummary = null;
+  const mode = getSetting('studyLimitMode', 'none');
+  const autoCourseEnabled = getSetting('autoCourse', false);
+  const targetVal = getConfiguredLimitTarget(mode);
+  const { reached } = updateLimitConfig(mode, targetVal, autoCourseEnabled);
+
+  if (reached && autoCourseEnabled) {
+    const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+    handleLimitReached(label);
+    return;
+  }
+
+  startLimitTimerIfNeeded();
+  pushStudyLimitUI();
+}
+
+onChange('studyLimitMode', onStudyLimitSettingChange);
+onChange('studyLimitLessons', onStudyLimitSettingChange);
+onChange('studyLimitMinutes', onStudyLimitSettingChange);

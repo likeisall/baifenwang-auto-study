@@ -29,8 +29,10 @@ import { appendLog } from '../ui/builder.js';
 // State
 // ---------------------------------------------------------------------------
 
-/** Whether the interceptor is currently active (installed & enforcing). */
-let active = false;
+/** Whether the interceptor is currently active (installed & enforcing).
+ *  Peeks persisted setting synchronously so document-start callers see the
+ *  user's preference immediately without waiting for DOMContentLoaded. */
+let active = Boolean(getSetting('disableVisibilityCheck', false));
 
 /** Whether install() has ever been called (prevents double-install). */
 let installed = false;
@@ -241,9 +243,10 @@ export function installVisibilityInterceptor() {
   // --- document.webkitHidden (legacy Safari/Chrome) ---
   try {
     if ('webkitHidden' in document) {
-      _originalWebkitHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'webkitHidden');
+      _originalWebkitHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'webkitHidden')
+        || Object.getOwnPropertyDescriptor(Document.prototype, 'webkitHidden');
       Object.defineProperty(document, 'webkitHidden', {
-        get: () => active ? false : (_originalWebkitHiddenDescriptor
+        get: () => active ? false : (_originalWebkitHiddenDescriptor?.get
           ? _originalWebkitHiddenDescriptor.get.call(document)
           : false),
         configurable: true,
@@ -257,9 +260,10 @@ export function installVisibilityInterceptor() {
   // --- document.msHidden (legacy IE) ---
   try {
     if ('msHidden' in document) {
-      _originalMsHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'msHidden');
+      _originalMsHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'msHidden')
+        || Object.getOwnPropertyDescriptor(Document.prototype, 'msHidden');
       Object.defineProperty(document, 'msHidden', {
-        get: () => active ? false : (_originalMsHiddenDescriptor
+        get: () => active ? false : (_originalMsHiddenDescriptor?.get
           ? _originalMsHiddenDescriptor.get.call(document)
           : false),
         configurable: true,

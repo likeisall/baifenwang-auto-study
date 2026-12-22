@@ -133,8 +133,9 @@ let _cachedAudioCtx = null;
 
 /**
  * Create a silent audio track using the Web Audio API.
- * Reuses a single AudioContext across all calls to avoid resource leaks.
- * @returns {MediaStreamTrack|null}
+ * Reuses a single AudioContext across all calls and returns a cleanup handle
+ * so oscillator/gain nodes are stopped and disconnected when the stream ends.
+ * @returns {{ track: MediaStreamTrack, cleanup: () => void }|null}
  */
 function createSilentAudioTrack() {
   try {
@@ -143,7 +144,7 @@ function createSilentAudioTrack() {
     }
     // Resume if suspended (browsers may suspend inactive contexts)
     if (_cachedAudioCtx.state === 'suspended') {
-      _cachedAudioCtx.resume();
+      _cachedAudioCtx.resume().catch(() => { /* ignore autoplay policy rejection */ });
     }
     const oscillator = _cachedAudioCtx.createOscillator();
     const gain = _cachedAudioCtx.createGain();
@@ -155,11 +156,18 @@ function createSilentAudioTrack() {
     gain.connect(dest);
     oscillator.start();
 
+    const cleanup = () => {
+      try { oscillator.stop(); } catch (_) { /* already stopped */ }
+      try { oscillator.disconnect(); } catch (_) { /* noop */ }
+      try { gain.disconnect(); } catch (_) { /* noop */ }
+    };
+
     const tracks = dest.stream.getAudioTracks();
     if (tracks.length > 0) {
       debug('Video interceptor: created silent audio track');
-      return tracks[0];
+      return { track: tracks[0], cleanup };
     }
+    cleanup();
     return null;
   } catch (e) {
     debug('Video interceptor: could not create silent audio track:', e);
@@ -302,28 +310,49 @@ async function createFakeStream(constraints, originalFn) {
   }
 
   // Add silent audio track if audio was requested
+  let audioCleanup = null;
   if (constraints?.audio) {
-    const audioTrack = createSilentAudioTrack();
-    if (audioTrack) {
-      stream.addTrack(audioTrack);
+    const audioRes = createSilentAudioTrack();
+    if (audioRes) {
+      stream.addTrack(audioRes.track);
+      audioCleanup = audioRes.cleanup;
     }
   }
 
-  // Clean up when the stream ends
+  // Idempotent teardown — handles BOTH involuntary 'ended' events AND
+  // programmatic track.stop() calls (which per W3C spec do NOT fire 'ended').
+  let tornDown = false;
+  const teardownStream = () => {
+    if (tornDown) return;
+    tornDown = true;
+    debug('Video interceptor: fake stream torn down, cleaning up');
+    cleanupState(state);
+    if (audioCleanup) {
+      audioCleanup();
+      audioCleanup = null;
+    }
+    activeStreams.delete(stream);
+    activeStreamSet.delete(stream);
+    streamConstraints.delete(stream);
+    _activeStreamCount = Math.max(0, _activeStreamCount - 1);
+    if (_activeStreamCount === 0) {
+      _fakeStreamActive = false;
+      debug('Video interceptor: no more active fake streams, clearing flag');
+    }
+  };
+
   const videoTracks = stream.getVideoTracks();
   if (videoTracks.length > 0) {
-    videoTracks[0].addEventListener('ended', () => {
-      debug('Video interceptor: fake stream track ended, cleaning up');
-      cleanupState(state);
-      activeStreams.delete(stream);
-      activeStreamSet.delete(stream);
-      streamConstraints.delete(stream);
-      _activeStreamCount = Math.max(0, _activeStreamCount - 1);
-      if (_activeStreamCount === 0) {
-        _fakeStreamActive = false;
-        debug('Video interceptor: no more active fake streams, clearing flag');
+    const vTrack = videoTracks[0];
+    vTrack.addEventListener('ended', teardownStream);
+    const origStop = vTrack.stop.bind(vTrack);
+    vTrack.stop = () => {
+      try {
+        origStop();
+      } finally {
+        teardownStream();
       }
-    });
+    };
   }
 
   activeStreams.set(stream, state);
@@ -485,14 +514,17 @@ export async function switchToRealCamera(fakeStream, constraints) {
  * @returns {Promise<MediaStream>} A new fake MediaStream
  */
 export async function switchToFakeCamera(realStream, constraints) {
-  // Stop real stream tracks if provided
-  if (realStream) {
+  // Acquire the fake stream FIRST — if this throws, the real stream survives
+  const fakeStream = await createFakeStream(constraints, originalGetUserMedia);
+
+  // Now stop the previous real stream tracks
+  if (realStream && realStream !== fakeStream) {
     for (const track of realStream.getTracks()) {
       track.stop();
     }
   }
 
-  return createFakeStream(constraints, originalGetUserMedia);
+  return fakeStream;
 }
 
 /**

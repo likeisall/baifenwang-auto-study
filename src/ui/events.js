@@ -4,8 +4,9 @@
 
 import { addImages, removeImage, clearPool, poolSize, poolCapacity, addImageFromDataURI } from '../pool/image-pool.js';
 import { findVideoElement, captureFrame, isFrameUseful } from '../utils/video-capture.js';
-import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS } from '../config.js';
+import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG } from '../config.js';
 import { getSetting, setSetting, onChange } from '../settings.js';
+import { normalizeLimitValue } from '../utils/study-limit.js';
 import { icons } from './icons.js';
 import { refreshPoolUI, appendLog, setStatus, hideStatsPopup, showExportModal, showImportModal, closeIEModal } from './builder.js';
 import { openFacePreview } from './face-preview.js';
@@ -193,6 +194,104 @@ export function bindSettings(panel) {
         : '动态权重: 关 — 所有图片等概率随机选取';
     }
   });
+
+  // ---- Study limit controls (none / lessons / minutes) ----
+  bindStudyLimit(panel);
+}
+
+/**
+ * Bind study limit mode selector, numeric input, quick presets, and reset button.
+ * @param {HTMLElement} panel
+ */
+function bindStudyLimit(panel) {
+  const segBtns = panel.querySelectorAll('.bfw-limit-seg-btn');
+  const configEl = panel.querySelector('#bfw-limit-config');
+  const inputEl = panel.querySelector('#bfw-limit-value');
+  const unitEl = panel.querySelector('#bfw-limit-unit');
+  const presetsEl = panel.querySelector('#bfw-limit-presets');
+  const resetBtn = panel.querySelector('#bfw-limit-reset');
+
+  if (!segBtns.length || !configEl || !inputEl || !unitEl || !presetsEl) return;
+
+  function renderLimitControls() {
+    const mode = getSetting('studyLimitMode', 'none');
+    segBtns.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.limitMode === mode);
+    });
+
+    if (mode === 'none') {
+      configEl.style.display = 'none';
+      return;
+    }
+
+    configEl.style.display = '';
+    const isLessons = mode === 'lessons';
+    const currentVal = normalizeLimitValue(
+      mode,
+      getSetting(
+        isLessons ? 'studyLimitLessons' : 'studyLimitMinutes',
+        isLessons ? STUDY_LIMIT_CONFIG.DEFAULT_LESSONS : STUDY_LIMIT_CONFIG.DEFAULT_MINUTES,
+      ),
+    );
+
+    inputEl.min = String(isLessons ? STUDY_LIMIT_CONFIG.MIN_LESSONS : STUDY_LIMIT_CONFIG.MIN_MINUTES);
+    inputEl.max = String(isLessons ? STUDY_LIMIT_CONFIG.MAX_LESSONS : STUDY_LIMIT_CONFIG.MAX_MINUTES);
+    inputEl.value = String(currentVal);
+    unitEl.textContent = isLessons ? '节' : '分钟';
+
+    const presets = isLessons ? STUDY_LIMIT_CONFIG.LESSON_PRESETS : STUDY_LIMIT_CONFIG.MINUTE_PRESETS;
+    presetsEl.textContent = '';
+    for (const val of presets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `bfw-limit-preset-btn${val === currentVal ? ' active' : ''}`;
+      btn.textContent = isLessons ? `${val} 节` : `${val} 分钟`;
+      btn.addEventListener('click', () => {
+        setSetting(isLessons ? 'studyLimitLessons' : 'studyLimitMinutes', val);
+      });
+      presetsEl.appendChild(btn);
+    }
+  }
+
+  function commitInputValue() {
+    const mode = getSetting('studyLimitMode', 'none');
+    if (mode !== 'lessons' && mode !== 'minutes') return;
+    const clamped = normalizeLimitValue(mode, inputEl.value);
+    inputEl.value = String(clamped);
+    setSetting(mode === 'lessons' ? 'studyLimitLessons' : 'studyLimitMinutes', clamped);
+    renderLimitControls();
+  }
+
+  segBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextMode = btn.dataset.limitMode;
+      if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes') {
+        setSetting('studyLimitMode', nextMode);
+      }
+    });
+  });
+
+  inputEl.addEventListener('change', commitInputValue);
+  inputEl.addEventListener('blur', commitInputValue);
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitInputValue();
+      inputEl.blur();
+    }
+  });
+
+  if (resetBtn) {
+    resetBtn.addEventListener('click', () => {
+      panel.dispatchEvent(new CustomEvent('bfw:reset-study-limit', { bubbles: true }));
+    });
+  }
+
+  onChange('studyLimitMode', renderLimitControls);
+  onChange('studyLimitLessons', renderLimitControls);
+  onChange('studyLimitMinutes', renderLimitControls);
+
+  renderLimitControls();
 }
 
 /**

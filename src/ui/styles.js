@@ -3056,4 +3056,218 @@ export const STYLES = `
     display: flex;
     align-items: center;
   }
+
+  /* ================================================================
+   * Study Limit (单次刷课限额)
+   * ================================================================ */
+
+  .bfw-limit-box {
+    margin: 2px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bfw-limit-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-limit-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-limit-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #89b4fa;
+  }
+
+  .bfw-limit-seg {
+    display: inline-flex;
+    background: #181825;
+    border: 1px solid #313244;
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .bfw-limit-seg-btn {
+    background: transparent;
+    border: none;
+    color: #a6adc8;
+    font-size: 10px;
+    padding: 3px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+    line-height: 1.2;
+  }
+
+  .bfw-limit-seg-btn:hover {
+    color: #cdd6f4;
+  }
+
+  .bfw-limit-seg-btn.active {
+    background: #89b4fa;
+    color: #1e1e2e;
+    font-weight: 600;
+  }
+
+  .bfw-limit-config {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .bfw-limit-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
+  .bfw-limit-input-prefix {
+    flex-shrink: 0;
+  }
+
+  .bfw-limit-input {
+    width: 68px;
+    padding: 3px 6px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+    outline: none;
+  }
+
+  .bfw-limit-input:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-unit {
+    color: #cdd6f4;
+    font-size: 11px;
+  }
+
+  .bfw-limit-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .bfw-limit-preset-btn {
+    background: #313244;
+    border: 1px solid transparent;
+    color: #bac2de;
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+
+  .bfw-limit-preset-btn:hover {
+    background: #45475a;
+    color: #cdd6f4;
+  }
+
+  .bfw-limit-preset-btn.active {
+    background: rgba(137, 180, 250, 0.18);
+    border-color: #89b4fa;
+    color: #89b4fa;
+    font-weight: 600;
+  }
+
+  .bfw-limit-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 6px;
+    border-top: 1px dashed #313244;
+  }
+
+  .bfw-limit-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-limit-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+  }
+
+  .bfw-limit-progress.is-active .bfw-limit-label {
+    color: #89b4fa;
+  }
+
+  .bfw-limit-progress.is-reached .bfw-limit-label {
+    color: #a6e3a1;
+  }
+
+  .bfw-limit-reset {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: transparent;
+    border: 1px solid #45475a;
+    color: #a6adc8;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: color 0.15s, border-color 0.15s;
+  }
+
+  .bfw-limit-reset .bfw-icon {
+    width: 10px;
+    height: 10px;
+  }
+
+  .bfw-limit-reset:hover {
+    color: #cdd6f4;
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-bar-track {
+    height: 4px;
+    background: #181825;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .bfw-limit-bar-fill {
+    height: 100%;
+    background: #89b4fa;
+    border-radius: 2px;
+    transition: width 0.3s ease;
+  }
+
+  .bfw-limit-progress.is-reached .bfw-limit-bar-fill {
+    background: #a6e3a1;
+  }
+
+  .bfw-limit-detail {
+    font-size: 10px;
+    color: #a6adc8;
+  }
 `;

@@ -31,17 +31,25 @@ const _handlers = [];
  * @param {(mutations: MutationRecord[]) => void} fn
  * @returns {() => void} unsubscribe function
  */
+function ensureObserverAttached() {
+  if (_observer || _handlers.length === 0) return;
+  if (!document.body) {
+    document.addEventListener('DOMContentLoaded', ensureObserverAttached, { once: true });
+    return;
+  }
+  const obs = new MutationObserver((mutations) => {
+    const snapshot = _handlers.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      try { snapshot[i](mutations); } catch (_) { /* isolate failures */ }
+    }
+  });
+  obs.observe(document.body, { childList: true, subtree: true });
+  _observer = obs;
+}
+
 export function registerBodyMutationHandler(fn) {
   _handlers.push(fn);
-
-  if (!_observer) {
-    _observer = new MutationObserver((mutations) => {
-      for (let i = 0; i < _handlers.length; i++) {
-        try { _handlers[i](mutations); } catch (_) { /* isolate failures */ }
-      }
-    });
-    _observer.observe(document.body, { childList: true, subtree: true });
-  }
+  ensureObserverAttached();
 
   return () => {
     const idx = _handlers.indexOf(fn);

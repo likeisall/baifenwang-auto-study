@@ -244,11 +244,6 @@ function refreshTrendChart(panel) {
 
   const data = getDailyTrendData(7);
 
-  // Skip redraw if data hasn't changed (optimization for frequent refreshStats calls)
-  const dataKey = JSON.stringify(data.map(d => [d.duration, d.lessons]));
-  if (_lastChartDataKey === dataKey) return;
-  _lastChartDataKey = dataKey;
-
   const ctx = canvas.getContext('2d');
 
   // Set canvas size (2x for retina)
@@ -258,6 +253,11 @@ function refreshTrendChart(panel) {
   // Parent is hidden (display:none) — skip and don't cache, so the next call
   // after the panel is expanded draws correctly.
   if (cssWidth === 0) return;
+
+  // Skip redraw if data hasn't changed (only cache after confirming visible width)
+  const dataKey = JSON.stringify(data.map(d => [d.duration, d.lessons]));
+  if (_lastChartDataKey === dataKey) return;
+  _lastChartDataKey = dataKey;
 
   canvas.width = cssWidth * dpr;
   canvas.height = 140 * dpr;
@@ -372,13 +372,20 @@ function refreshTrendChart(panel) {
   drawLineSeries(durationPoints, '#89b4fa', durationGradient);
 
   // Draw dots only (no labels)
+  function toRgba(hexColor, alpha) {
+    const m = /^#([0-9a-f]{6})$/i.exec(hexColor);
+    if (!m) return hexColor;
+    const n = parseInt(m[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  }
+
   function drawDots(points, color) {
     points.forEach((p) => {
       const active = p.value > 0;
       if (active) {
         ctx.beginPath();
         ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
-        ctx.fillStyle = color.replace(')', ', 0.15)').replace('rgb', 'rgba');
+        ctx.fillStyle = toRgba(color, 0.15);
         ctx.fill();
       }
       ctx.beginPath();

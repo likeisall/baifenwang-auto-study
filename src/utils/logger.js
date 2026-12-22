@@ -13,10 +13,10 @@ const STYLES = {
 };
 
 const LABELS = {
-  debug: 'DBG',
-  info: 'INF',
-  warn: 'WRN',
-  error: 'ERR',
+  [LOG_LEVEL.DEBUG]: 'DBG',
+  [LOG_LEVEL.INFO]: 'INF',
+  [LOG_LEVEL.WARN]: 'WRN',
+  [LOG_LEVEL.ERROR]: 'ERR',
 };
 
 function shouldLog(level) {

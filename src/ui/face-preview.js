@@ -70,11 +70,14 @@ const TIER_CSS = {
   fallback: 'fp-tier-fallback',
 };
 
-/** Escape HTML text. */
+/** Escape HTML text & attribute values. */
 function esc(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 // ---------------------------------------------------------------------------

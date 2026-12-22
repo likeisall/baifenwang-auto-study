@@ -8,7 +8,7 @@
  * Reserved for future expansion: auto-course (自动刷课) settings group.
  */
 
-import { SETTINGS_KEY } from './config.js';
+import { SETTINGS_KEY, STUDY_LIMIT_CONFIG } from './config.js';
 import { info, debug, warn } from './utils/logger.js';
 import { getStorageAdapter } from './utils/storage-adapter.js';
 
@@ -27,6 +27,12 @@ const DEFAULTS = {
   // ---- Auto-course (自动刷课) ----
   /** Enable auto-course processor — auto-plays course videos and monitors progress */
   autoCourse: false,
+  /** Study limit mode: 'none' | 'lessons' | 'minutes' */
+  studyLimitMode: 'none',
+  /** Target lessons per run when studyLimitMode === 'lessons' */
+  studyLimitLessons: STUDY_LIMIT_CONFIG.DEFAULT_LESSONS,
+  /** Target duration (minutes) per run when studyLimitMode === 'minutes' */
+  studyLimitMinutes: STUDY_LIMIT_CONFIG.DEFAULT_MINUTES,
   /** Prevent the site from detecting tab-switch / window minimization */
   disableVisibilityCheck: false,
 
@@ -74,7 +80,7 @@ export async function loadSettings() {
   }
 
   loaded = true;
-  info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
+  info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, studyLimit=${state.studyLimitMode}(${state.studyLimitLessons}课/${state.studyLimitMinutes}分), disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
 }
 
 /**

@@ -49,23 +49,64 @@ let _adapter = null;
  */
 function detectLocalStorage() {
   try {
+    // 1. Verify read access first (throws SecurityError in blocked/private contexts)
     const testKey = '__bfw_storage_test__';
-    localStorage.setItem(testKey, '1');
-    localStorage.removeItem(testKey);
+    localStorage.getItem(testKey);
+
+    // 2. Verify write access, but treat QuotaExceededError as "available, just full"
+    //    so a full pool never gets silently hidden behind an empty in-memory fallback.
+    try {
+      localStorage.setItem(testKey, '1');
+      localStorage.removeItem(testKey);
+    } catch (writeErr) {
+      const isQuota = writeErr && (
+        writeErr.name === 'QuotaExceededError'
+        || writeErr.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+        || writeErr.code === 22
+        || writeErr.code === 1014
+      );
+      if (!isQuota) throw writeErr;
+      warn('Storage: localStorage is at quota on startup, keeping persistent backend');
+    }
+
     return {
-      get: (key) => Promise.resolve(localStorage.getItem(key)),
-      set: (key, value) => { localStorage.setItem(key, value); return Promise.resolve(); },
-      remove: (key) => { localStorage.removeItem(key); return Promise.resolve(); },
-      keys: () => {
-        const out = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k) out.push(k);
+      get: (key) => {
+        try {
+          return Promise.resolve(localStorage.getItem(key));
+        } catch (e) {
+          return Promise.reject(e);
         }
-        return Promise.resolve(out);
+      },
+      set: (key, value) => {
+        try {
+          localStorage.setItem(key, value);
+          return Promise.resolve();
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      },
+      remove: (key) => {
+        try {
+          localStorage.removeItem(key);
+          return Promise.resolve();
+        } catch (e) {
+          return Promise.reject(e);
+        }
+      },
+      keys: () => {
+        try {
+          const out = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k) out.push(k);
+          }
+          return Promise.resolve(out);
+        } catch (e) {
+          return Promise.reject(e);
+        }
       },
     };
-  } catch (_) { /* unavailable (private browsing, quota, etc.) */ }
+  } catch (_) { /* unavailable (private browsing, SecurityError, etc.) */ }
   return null;
 }
 

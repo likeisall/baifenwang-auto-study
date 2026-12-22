@@ -367,6 +367,32 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // Progress tracker storage key
   const PROGRESS_TRACKER_KEY = 'bfw_progress';
 
+  // Study limit runtime state storage key (persists across page reloads)
+  const STUDY_LIMIT_STATE_KEY = 'bfw_study_limit_state';
+
+  // Study limit (单次刷课限额) defaults and bounds
+  const STUDY_LIMIT_CONFIG = {
+    /** Default lesson count limit */
+    DEFAULT_LESSONS: 3,
+    MIN_LESSONS: 1,
+    MAX_LESSONS: 999,
+    /** Default duration limit in minutes */
+    DEFAULT_MINUTES: 30,
+    MIN_MINUTES: 1,
+    MAX_MINUTES: 1440,
+    /** Quick preset buttons in UI */
+    LESSON_PRESETS: [1, 3, 5, 10],
+    MINUTE_PRESETS: [15, 30, 60, 120],
+    /** Max age (ms) to resume a persisted limit run across page reloads */
+    RESUME_MAX_AGE_MS: 4 * 60 * 60 * 1000,
+    /** Max reload gap (seconds) credited to elapsed time on page reload */
+    REFRESH_GAP_CAP_S: 300,
+    /** Max single tick delta (seconds) to guard against OS sleep jumps */
+    TICK_MAX_DELTA_S: 60,
+    /** How often to persist elapsed seconds during timed runs (ms) */
+    PERSIST_INTERVAL_MS: 5000,
+  };
+
   // Progress tracker behavior thresholds
   const PROGRESS_TRACKER_CONFIG = {
     /** Sessions shorter than this (seconds) with 0 lessons completed are discarded on end. */
@@ -495,10 +521,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   };
 
   const LABELS = {
-    debug: 'DBG',
-    info: 'INF',
-    warn: 'WRN',
-    error: 'ERR',
+    [LOG_LEVEL.DEBUG]: 'DBG',
+    [LOG_LEVEL.INFO]: 'INF',
+    [LOG_LEVEL.WARN]: 'WRN',
+    [LOG_LEVEL.ERROR]: 'ERR',
   };
 
   function shouldLog(level) {
@@ -595,23 +621,64 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    */
   function detectLocalStorage() {
     try {
+      // 1. Verify read access first (throws SecurityError in blocked/private contexts)
       const testKey = '__bfw_storage_test__';
-      localStorage.setItem(testKey, '1');
-      localStorage.removeItem(testKey);
+      localStorage.getItem(testKey);
+
+      // 2. Verify write access, but treat QuotaExceededError as "available, just full"
+      //    so a full pool never gets silently hidden behind an empty in-memory fallback.
+      try {
+        localStorage.setItem(testKey, '1');
+        localStorage.removeItem(testKey);
+      } catch (writeErr) {
+        const isQuota = writeErr && (
+          writeErr.name === 'QuotaExceededError'
+          || writeErr.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+          || writeErr.code === 22
+          || writeErr.code === 1014
+        );
+        if (!isQuota) throw writeErr;
+        warn('Storage: localStorage is at quota on startup, keeping persistent backend');
+      }
+
       return {
-        get: (key) => Promise.resolve(localStorage.getItem(key)),
-        set: (key, value) => { localStorage.setItem(key, value); return Promise.resolve(); },
-        remove: (key) => { localStorage.removeItem(key); return Promise.resolve(); },
-        keys: () => {
-          const out = [];
-          for (let i = 0; i < localStorage.length; i++) {
-            const k = localStorage.key(i);
-            if (k) out.push(k);
+        get: (key) => {
+          try {
+            return Promise.resolve(localStorage.getItem(key));
+          } catch (e) {
+            return Promise.reject(e);
           }
-          return Promise.resolve(out);
+        },
+        set: (key, value) => {
+          try {
+            localStorage.setItem(key, value);
+            return Promise.resolve();
+          } catch (e) {
+            return Promise.reject(e);
+          }
+        },
+        remove: (key) => {
+          try {
+            localStorage.removeItem(key);
+            return Promise.resolve();
+          } catch (e) {
+            return Promise.reject(e);
+          }
+        },
+        keys: () => {
+          try {
+            const out = [];
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k) out.push(k);
+            }
+            return Promise.resolve(out);
+          } catch (e) {
+            return Promise.reject(e);
+          }
         },
       };
-    } catch (_) { /* unavailable (private browsing, quota, etc.) */ }
+    } catch (_) { /* unavailable (private browsing, SecurityError, etc.) */ }
     return null;
   }
 
@@ -679,6 +746,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // ---- Auto-course (自动刷课) ----
     /** Enable auto-course processor — auto-plays course videos and monitors progress */
     autoCourse: false,
+    /** Study limit mode: 'none' | 'lessons' | 'minutes' */
+    studyLimitMode: 'none',
+    /** Target lessons per run when studyLimitMode === 'lessons' */
+    studyLimitLessons: STUDY_LIMIT_CONFIG.DEFAULT_LESSONS,
+    /** Target duration (minutes) per run when studyLimitMode === 'minutes' */
+    studyLimitMinutes: STUDY_LIMIT_CONFIG.DEFAULT_MINUTES,
     /** Prevent the site from detecting tab-switch / window minimization */
     disableVisibilityCheck: false,
 
@@ -726,7 +799,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     loaded$1 = true;
-    info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
+    info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, studyLimit=${state.studyLimitMode}(${state.studyLimitLessons}课/${state.studyLimitMinutes}分), disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
   }
 
   /**
@@ -1096,7 +1169,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     );
 
     if (unfinished) {
-      currentSession = { ...unfinished };
+      // Keep the live reference inside progressData.sessions so debounced saves persist updates
+      currentSession = unfinished;
       debug(`ProgressTracker: recovered unfinished session ${unfinished.id} after page reload`);
       return unfinished.id;
     }
@@ -1429,8 +1503,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {{ sessionsCount: number, totalDuration: number, lessonsCompleted: number, coursesCount: number, totalLessons: number }}
    */
   function getAllTimeStats() {
+    // Only count completed sessions with positive duration (excludes active sessions
+    // whose lessonsCompleted still holds cumulative React totals and sealed 0-sec stubs)
+    const completed = progressData.sessions.filter((s) => s.endTime && (s.duration || 0) > 0);
     const totalDuration = Math.round(
-      progressData.sessions.reduce((sum, s) => sum + (s.duration || 0), 0) / 60
+      completed.reduce((sum, s) => sum + (s.duration || 0), 0) / 60
     );
 
     const totalLessons = Object.values(progressData.courses).reduce(
@@ -1439,9 +1516,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     );
 
     return {
-      sessionsCount: progressData.sessions.length,
+      sessionsCount: completed.length,
       totalDuration,
-      lessonsCompleted: progressData.sessions.reduce((sum, s) => sum + s.lessonsCompleted, 0),
+      lessonsCompleted: completed.reduce((sum, s) => sum + (s.lessonsCompleted || 0), 0),
       coursesCount: Object.keys(progressData.courses).length,
       totalLessons,
     };
@@ -1508,6 +1585,375 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    */
   function getProgressData() {
     return progressData;
+  }
+
+  /**
+   * @file Study limit tracker — manages per-run lesson count or duration limits.
+   *
+   * Persists the active run state across page reloads (e.g. course transitions)
+   * so the user's "study N lessons" or "study M minutes" budget survives reloads.
+   * Resets automatically when the target is reached or when autoCourse is turned off.
+   */
+
+
+  /**
+   * @typedef {'none'|'lessons'|'minutes'} StudyLimitMode
+   *
+   * @typedef {Object} StudyLimitState
+   * @property {boolean} active
+   * @property {'lessons'|'minutes'} mode
+   * @property {number} target - Target lesson count or target seconds
+   * @property {number} completedLessons
+   * @property {number} elapsedSeconds
+   * @property {number} startedAt
+   * @property {number} lastTickAt
+   */
+
+  /** @type {StudyLimitState|null} */
+  let _state = null;
+
+  /** Last time `_state` was flushed to localStorage. */
+  let _lastPersistAt = 0;
+
+  // ---------------------------------------------------------------------------
+  // Validation & formatting helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Clamp and normalize a numeric limit value.
+   * @param {'lessons'|'minutes'} mode
+   * @param {*} raw
+   * @returns {number}
+   */
+  function normalizeLimitValue(mode, raw) {
+    const num = Number(raw);
+    if (mode === 'lessons') {
+      if (!Number.isFinite(num)) return STUDY_LIMIT_CONFIG.DEFAULT_LESSONS;
+      return Math.min(
+        STUDY_LIMIT_CONFIG.MAX_LESSONS,
+        Math.max(STUDY_LIMIT_CONFIG.MIN_LESSONS, Math.round(num)),
+      );
+    }
+    if (!Number.isFinite(num)) return STUDY_LIMIT_CONFIG.DEFAULT_MINUTES;
+    return Math.min(
+      STUDY_LIMIT_CONFIG.MAX_MINUTES,
+      Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(num)),
+    );
+  }
+
+  /**
+   * Format seconds as MM:SS or H:MM:SS.
+   * @param {number} totalSeconds
+   * @returns {string}
+   */
+  function formatCountdown(totalSeconds) {
+    const secs = Math.max(0, Math.ceil(totalSeconds));
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistence (sync localStorage for reliable cross-reload & beforeunload)
+  // ---------------------------------------------------------------------------
+
+  function readPersistedState() {
+    try {
+      const raw = localStorage.getItem(STUDY_LIMIT_STATE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || !parsed.active) return null;
+      if (parsed.mode !== 'lessons' && parsed.mode !== 'minutes') return null;
+      if (typeof parsed.target !== 'number' || !Number.isFinite(parsed.target) || parsed.target <= 0) return null;
+      return {
+        active: true,
+        mode: parsed.mode,
+        target: parsed.target,
+        completedLessons: Number.isFinite(parsed.completedLessons) && parsed.completedLessons >= 0 ? parsed.completedLessons : 0,
+        elapsedSeconds: Number.isFinite(parsed.elapsedSeconds) && parsed.elapsedSeconds >= 0 ? parsed.elapsedSeconds : 0,
+        startedAt: Number.isFinite(parsed.startedAt) ? parsed.startedAt : Date.now(),
+        lastTickAt: Number.isFinite(parsed.lastTickAt) ? parsed.lastTickAt : Date.now(),
+      };
+    } catch (e) {
+      warn('StudyLimit: failed to read persisted state:', e);
+      return null;
+    }
+  }
+
+  function writePersistedState(state) {
+    try {
+      if (!state) {
+        localStorage.removeItem(STUDY_LIMIT_STATE_KEY);
+      } else {
+        localStorage.setItem(STUDY_LIMIT_STATE_KEY, JSON.stringify(state));
+      }
+      _lastPersistAt = Date.now();
+    } catch (e) {
+      warn('StudyLimit: failed to persist state:', e);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Core state transitions
+  // ---------------------------------------------------------------------------
+
+  function toTargetUnits(mode, limitValue) {
+    const clean = normalizeLimitValue(mode, limitValue);
+    return mode === 'minutes' ? clean * 60 : clean;
+  }
+
+  function isReached(state) {
+    if (!state || !state.active) return false;
+    if (state.mode === 'lessons') {
+      return state.completedLessons >= state.target;
+    }
+    return state.elapsedSeconds >= state.target;
+  }
+
+  /**
+   * Start a new limit run or resume an unfinished persisted run of the same mode.
+   *
+   * @param {StudyLimitMode} mode
+   * @param {number} limitValue - Lesson count (if 'lessons') or minutes (if 'minutes')
+   * @param {number} [now=Date.now()]
+   * @returns {{ state: StudyLimitState|null, resumed: boolean, reached: boolean }}
+   */
+  function initOrResumeLimit(mode, limitValue, now = Date.now()) {
+    if (mode !== 'lessons' && mode !== 'minutes') {
+      resetLimitState();
+      return { state: null, resumed: false, reached: false };
+    }
+
+    const target = toTargetUnits(mode, limitValue);
+    const existing = _state || readPersistedState();
+
+    if (existing && existing.active && existing.mode === mode) {
+      const ageMs = now - existing.lastTickAt;
+      if (ageMs >= 0 && ageMs <= STUDY_LIMIT_CONFIG.RESUME_MAX_AGE_MS) {
+        const next = { ...existing, target };
+        if (mode === 'minutes') {
+          const gapSec = ageMs / 1000;
+          // Credit normal page-reload/transition time; ignore long idle gaps
+          if (gapSec > 0 && gapSec <= STUDY_LIMIT_CONFIG.REFRESH_GAP_CAP_S) {
+            next.elapsedSeconds += gapSec;
+          }
+        }
+        next.lastTickAt = now;
+        _state = next;
+        writePersistedState(_state);
+        debug(`StudyLimit: resumed ${mode} run (progress=${mode === 'lessons' ? next.completedLessons : Math.round(next.elapsedSeconds)}/${target})`);
+        return { state: _state, resumed: true, reached: isReached(_state) };
+      }
+    }
+
+    _state = {
+      active: true,
+      mode,
+      target,
+      completedLessons: 0,
+      elapsedSeconds: 0,
+      startedAt: now,
+      lastTickAt: now,
+    };
+    writePersistedState(_state);
+    debug(`StudyLimit: started new ${mode} run (target=${target})`);
+    return { state: _state, resumed: false, reached: false };
+  }
+
+  /**
+   * Advance elapsed time for a duration-limited run.
+   *
+   * @param {number} [now=Date.now()]
+   * @returns {{ reached: boolean, state: StudyLimitState|null }}
+   */
+  function tickLimitTime(now = Date.now()) {
+    if (!_state || !_state.active || _state.mode !== 'minutes') {
+      return { reached: false, state: _state };
+    }
+
+    const rawDeltaSec = (now - _state.lastTickAt) / 1000;
+    const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
+    _state.elapsedSeconds += deltaSec;
+    _state.lastTickAt = now;
+
+    const reached = isReached(_state);
+    if (reached || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS) {
+      writePersistedState(_state);
+    }
+
+    return { reached, state: _state };
+  }
+
+  /**
+   * Record one or more completed lessons for a lesson-limited run.
+   *
+   * @param {number} [count=1]
+   * @returns {{ reached: boolean, state: StudyLimitState|null }}
+   */
+  function recordCompletedLessons(count = 1) {
+    if (!_state || !_state.active || _state.mode !== 'lessons' || count <= 0) {
+      return { reached: false, state: _state };
+    }
+
+    _state.completedLessons += count;
+    _state.lastTickAt = Date.now();
+    writePersistedState(_state);
+
+    return { reached: isReached(_state), state: _state };
+  }
+
+  /**
+   * Update limit mode or target value while potentially running.
+   *
+   * @param {StudyLimitMode} mode
+   * @param {number} limitValue
+   * @param {boolean} autoCourseEnabled
+   * @param {number} [now=Date.now()]
+   * @returns {{ state: StudyLimitState|null, reached: boolean }}
+   */
+  function updateLimitConfig(mode, limitValue, autoCourseEnabled, now = Date.now()) {
+    if (!autoCourseEnabled || (mode !== 'lessons' && mode !== 'minutes')) {
+      resetLimitState();
+      return { state: null, reached: false };
+    }
+
+    const target = toTargetUnits(mode, limitValue);
+
+    // Switching mode restarts from 0
+    if (!_state || !_state.active || _state.mode !== mode) {
+      _state = {
+        active: true,
+        mode,
+        target,
+        completedLessons: 0,
+        elapsedSeconds: 0,
+        startedAt: now,
+        lastTickAt: now,
+      };
+      writePersistedState(_state);
+      return { state: _state, reached: false };
+    }
+
+    // Same mode — preserve accumulated progress and update target
+    _state.target = target;
+    _state.lastTickAt = now;
+    writePersistedState(_state);
+    return { state: _state, reached: isReached(_state) };
+  }
+
+  /**
+   * Clear active and persisted limit state.
+   */
+  function resetLimitState() {
+    _state = null;
+    writePersistedState(null);
+  }
+
+  /**
+   * Synchronously flush active timed run state before page unload.
+   */
+  function flushLimitStateSync() {
+    if (!_state || !_state.active) return;
+    if (_state.mode === 'minutes') {
+      const now = Date.now();
+      const rawDeltaSec = (now - _state.lastTickAt) / 1000;
+      const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
+      _state.elapsedSeconds += deltaSec;
+      _state.lastTickAt = now;
+    }
+    writePersistedState(_state);
+  }
+
+  /**
+   * Build a UI-friendly snapshot of the current limit status.
+   *
+   * @param {StudyLimitMode} mode
+   * @param {number} lessonsTarget
+   * @param {number} minutesTarget
+   * @param {boolean} autoCourseEnabled
+   * @param {string|null} [reachedSummary=null] - Non-null right after auto-stopping on target
+   * @returns {{
+   *   mode: StudyLimitMode,
+   *   active: boolean,
+   *   reached: boolean,
+   *   pct: number,
+   *   label: string,
+   *   detail: string,
+   *   canReset: boolean,
+   * }}
+   */
+  function buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCourseEnabled, reachedSummary = null) {
+    if (reachedSummary) {
+      return {
+        mode,
+        active: false,
+        reached: true,
+        pct: 100,
+        label: reachedSummary,
+        detail: '已暂停视频并关闭自动刷课与验证',
+        canReset: false,
+      };
+    }
+
+    if (mode === 'none') {
+      return {
+        mode: 'none',
+        active: false,
+        reached: false,
+        pct: 0,
+        label: '',
+        detail: '',
+        canReset: false,
+      };
+    }
+
+    const cleanLessons = normalizeLimitValue('lessons', lessonsTarget);
+    const cleanMinutes = normalizeLimitValue('minutes', minutesTarget);
+
+    if (!autoCourseEnabled || !_state || !_state.active || _state.mode !== mode) {
+      const goalText = mode === 'lessons' ? `${cleanLessons} 节课` : `${cleanMinutes} 分钟`;
+      return {
+        mode,
+        active: false,
+        reached: false,
+        pct: 0,
+        label: `目标 ${goalText}`,
+        detail: '开启「自动刷课」后开始计时/计数',
+        canReset: false,
+      };
+    }
+
+    if (mode === 'lessons') {
+      const done = _state.completedLessons;
+      const target = _state.target;
+      const remain = Math.max(0, target - done);
+      const pct = Math.min(100, Math.round((done / Math.max(target, 1)) * 100));
+      return {
+        mode,
+        active: true,
+        reached: false,
+        pct,
+        label: `已刷 ${done} / ${target} 节`,
+        detail: remain > 0 ? `剩余 ${remain} 节` : '即将停止',
+        canReset: done > 0,
+      };
+    }
+
+    const elapsed = _state.elapsedSeconds;
+    const targetSec = _state.target;
+    const remainSec = Math.max(0, targetSec - elapsed);
+    const pct = Math.min(100, Math.round((elapsed / Math.max(targetSec, 1)) * 100));
+    return {
+      mode,
+      active: true,
+      reached: false,
+      pct,
+      label: `剩余 ${formatCountdown(remainSec)}`,
+      detail: `已学 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`,
+      canReset: elapsed >= 1,
+    };
   }
 
   /**
@@ -2210,20 +2656,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
           if (w <= maxDim && h <= maxDim && dataUrl.length < 200 * 1024) {
             // Already small enough — return as-is
-            resolve(dataUrl);
+            resolve({ dataUrl, width: w, height: h });
             return;
           }
 
-          const scale = Math.min(maxDim / w, maxDim / h);
-          w = Math.round(w * scale);
-          h = Math.round(h * scale);
+          // Never upscale small images whose base64 size exceeds 200 KB
+          const scale = Math.min(1, maxDim / w, maxDim / h);
+          w = Math.max(1, Math.round(w * scale));
+          h = Math.max(1, Math.round(h * scale));
 
           const canvas = document.createElement('canvas');
           canvas.width = w;
           canvas.height = h;
           const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#000';
+          ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          resolve(canvas.toDataURL('image/jpeg', IMAGE_POOL_CONFIG.ORIG_JPEG_QUALITY));
+          const compressed = canvas.toDataURL('image/jpeg', IMAGE_POOL_CONFIG.ORIG_JPEG_QUALITY);
+          canvas.width = 0;
+          canvas.height = 0;
+          resolve({ dataUrl: compressed, width: w, height: h });
         } catch (e) {
           reject(e);
         }
@@ -2351,33 +2803,35 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           }
 
           // ---- Build transform ----
-          ctx.save();
-          ctx.translate(targetW / 2, targetH / 2);
-
           const flip = Math.random() < cfg.MUTATION_CHANCE_FLIP ? -1 : 1;
           const jitter = Math.random() < cfg.MUTATION_CHANCE_SCALE_JITTER;
-          const sx = flip * (jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1);
+          const scaleX = jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1;
+          const sx = flip * scaleX;
           const sy = jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1;
 
           const doRotate = Math.random() < cfg.MUTATION_CHANCE_ROTATE;
-          const angle = doRotate
-            ? lerp(cfg.MUTATION_ROTATE_RANGE, Math.random()) * Math.PI / 180
-            : 0;
+          const angleDeg = doRotate ? lerp(cfg.MUTATION_ROTATE_RANGE, Math.random()) : 0;
+          const angleRad = angleDeg * Math.PI / 180;
 
-          ctx.transform(sx, 0, 0, sy, 0, 0);
-          if (angle) ctx.rotate(angle);
+          ctx.save();
+          try {
+            ctx.translate(targetW / 2, targetH / 2);
+            ctx.transform(sx, 0, 0, sy, 0, 0);
+            if (angleRad) ctx.rotate(angleRad);
 
-          // Draw slightly larger when rotating so corners stay filled
-          const margin = doRotate ? 1.08 : 1.0;
-          ctx.drawImage(
-            img,
-            -targetW * margin / 2,
-            -targetH * margin / 2,
-            targetW * margin,
-            targetH * margin,
-          );
-          ctx.restore();
-          ctx.filter = 'none';
+            // Draw slightly larger when rotating so corners stay filled
+            const margin = doRotate ? 1.08 : 1.0;
+            ctx.drawImage(
+              img,
+              -targetW * margin / 2,
+              -targetH * margin / 2,
+              targetW * margin,
+              targetH * margin,
+            );
+          } finally {
+            ctx.restore();
+            ctx.filter = 'none';
+          }
 
           // ---- Export with quality jitter ----
           const q = lerp(cfg.MUTATION_QUALITY_RANGE, Math.random()).toFixed(3);
@@ -2388,10 +2842,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
             mutations.push({ type: 'flip', label: '水平翻转', value: '是' });
           }
           if (doRotate) {
-            mutations.push({ type: 'rotate', label: '旋转', value: `${angle.toFixed(1)}°` });
+            mutations.push({ type: 'rotate', label: '旋转', value: `${angleDeg.toFixed(1)}°` });
           }
           if (jitter) {
-            mutations.push({ type: 'scale', label: '缩放', value: `×${sx.toFixed(2)} / ×${sy.toFixed(2)}` });
+            mutations.push({ type: 'scale', label: '缩放', value: `×${scaleX.toFixed(2)} / ×${sy.toFixed(2)}` });
           }
           mutations.push({ type: 'quality', label: 'JPEG质量', value: `${Math.round(Number(q) * 100)}%` });
 
@@ -2436,9 +2890,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         _dHashCanvas.width = 9;
         _dHashCanvas.height = 8;
       }
-      const ctx = _dHashCanvas.getContext('2d');
+      const ctx = _dHashCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
 
+      ctx.clearRect(0, 0, 9, 8);
       ctx.drawImage(img, 0, 0, 9, 8);
       const { data } = ctx.getImageData(0, 0, 9, 8);
 
@@ -2523,9 +2978,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           const { dataUrl: cropped, width, height, cropRect } = await smartCropToStandard(img);
 
           // 6. Compress original for quota-friendly storage
-          let origDataUrl;
+          let origDataUrl = null;
+          let storedOrigW = img.naturalWidth;
+          let storedOrigH = img.naturalHeight;
+          let scaledCropRect = cropRect;
           try {
-            origDataUrl = await compressOriginal(dataUrl);
+            const compressed = await compressOriginal(dataUrl);
+            origDataUrl = compressed.dataUrl;
+            storedOrigW = compressed.width;
+            storedOrigH = compressed.height;
+            if (cropRect && img.naturalWidth > 0 && img.naturalHeight > 0
+                && (storedOrigW !== img.naturalWidth || storedOrigH !== img.naturalHeight)) {
+              const rx = storedOrigW / img.naturalWidth;
+              const ry = storedOrigH / img.naturalHeight;
+              scaledCropRect = {
+                x: Math.round(cropRect.x * rx),
+                y: Math.round(cropRect.y * ry),
+                w: Math.max(1, Math.round(cropRect.w * rx)),
+                h: Math.max(1, Math.round(cropRect.h * ry)),
+              };
+            }
           } catch (e) {
             warn(`Failed to compress original for "${file.name}":`, e);
             origDataUrl = null;
@@ -2538,7 +3010,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
             const duplicate = existingHashes.some((h) => hammingDistance(h, hash) <= threshold);
             if (duplicate) {
               debug(`File "${file.name}" is a perceptual duplicate, skipping`);
-              return resolve(null);
+              return resolve({ duplicate: true });
             }
           }
 
@@ -2547,13 +3019,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
             name: file.name,
             dataUrl: cropped,
             origDataUrl: origDataUrl,
-            origWidth: img.naturalWidth,
-            origHeight: img.naturalHeight,
-            hash: hash ? hash.toString(16) : null,
+            origWidth: storedOrigW,
+            origHeight: storedOrigH,
+            hash: hash !== null ? hash.toString(16) : null,
             size: cropped.length,
             width,
             height,
-            cropParams: origDataUrl ? cropRect : null,
+            cropParams: origDataUrl ? scaledCropRect : null,
           });
         };
         img.src = dataUrl;
@@ -2937,8 +3409,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     // ── No-repeat exclusion ──────────────────────────────────────────────
     // Avoid reusing faces that already passed verification this session.
-    // Build a list of eligible entry indices; fall back to the full pool
-    // if every image is excluded (tiny pool edge case).
+    // Work with stable entry IDs so mid-loop eviction never invalidates indices.
     const excludeIds = new Set();
     {
       if (_lastSuccessId != null) excludeIds.add(_lastSuccessId);
@@ -2947,41 +3418,38 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     }
 
-    /** @type {number[]} — indices into _meta.entries that are eligible for selection */
-    let eligibleIndices = [];
-    for (let i = 0; i < _meta.entries.length; i++) {
-      if (!excludeIds.has(_meta.entries[i].id)) {
-        eligibleIndices.push(i);
-      }
-    }
+    let eligibleIds = _meta.entries
+      .filter((e) => !excludeIds.has(e.id))
+      .map((e) => e.id);
 
-    const usingFallback = eligibleIndices.length === 0;
+    const usingFallback = eligibleIds.length === 0;
     if (usingFallback) {
-      eligibleIndices = _meta.entries.map((_, i) => i);
+      eligibleIds = _meta.entries.map((e) => e.id);
     }
 
     const maxRetries = 3;
-    const tried = new Set();
-
-    // Compute weights once — they don't change during retries
+    const triedIds = new Set();
     const useWeighted = getSetting('dynamicWeight', true);
-    const weights = useWeighted ? computeWeights() : null;
 
-    for (let attempt = 0; attempt < maxRetries && tried.size < eligibleIndices.length; attempt++) {
-      // Weighted or uniform random selection over eligible indices
-      let eligiblePos;
-      do {
-        if (useWeighted) {
-          const eligibleWeights = eligibleIndices.map((i) => weights[i]);
-          eligiblePos = weightedRandomIndex(eligibleWeights);
-        } else {
-          eligiblePos = Math.floor(Math.random() * eligibleIndices.length);
-        }
-      } while (tried.has(eligiblePos));
-      tried.add(eligiblePos);
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      const candidates = eligibleIds
+        .map((id) => _meta.entries.find((e) => e.id === id))
+        .filter((e) => e && !triedIds.has(e.id));
+      if (candidates.length === 0) break;
 
-      const idx = eligibleIndices[eligiblePos];
-      const entry = _meta.entries[idx];
+      let entry;
+      if (useWeighted) {
+        const weights = computeWeights();
+        const candWeights = candidates.map((e) => {
+          const curIdx = _meta.entries.indexOf(e);
+          return curIdx >= 0 ? weights[curIdx] : 1;
+        });
+        entry = candidates[weightedRandomIndex(candWeights)];
+      } else {
+        entry = candidates[Math.floor(Math.random() * candidates.length)];
+      }
+      triedIds.add(entry.id);
+
       const adapter = getStorageAdapter();
       const raw = await adapter.get(imgKey(entry.id));
 
@@ -3010,12 +3478,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         return raw;
       }
 
-      // Stale/dead entry — evict
+      // Stale/dead entry — evict by live index and also clean up original & exclusion state
       warn(`Image ${entry.id} ("${entry.name}") data missing or invalid, evicting`);
       await removeImageData(entry.id);
-      _meta.entries.splice(idx, 1);
-      // Also remove stale stats
+      try { await adapter.remove(imgOrigKey(entry.id)); } catch (_) { /* ignore */ }
+      const liveIdx = _meta.entries.findIndex((e) => e.id === entry.id);
+      if (liveIdx !== -1) _meta.entries.splice(liveIdx, 1);
       delete _stats[entry.id];
+      if (_lastSuccessId === entry.id) _lastSuccessId = null;
+      _sessionSuccessIds.delete(entry.id);
       await persistMeta();
       await persistStats();
     }
@@ -3038,32 +3509,31 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     const existingHashes = _meta.entries
       .map((e) => {
-        if (e.hash) {
+        if (e.hash !== null && e.hash !== undefined && e.hash !== '') {
           try { return BigInt('0x' + e.hash); } catch (_) { return null; }
         }
         return null;
       })
-      .filter(Boolean);
+      .filter((h) => h !== null);
 
     const results = { added: [], skipped: 0, duplicates: 0 };
 
     for (const file of files) {
-      // Capacity check
-      if (_meta.entries.length + results.added.length >= IMAGE_POOL_CONFIG.MAX_IMAGES) {
+      // Capacity check (_meta.entries already includes newly added items)
+      if (_meta.entries.length >= IMAGE_POOL_CONFIG.MAX_IMAGES) {
         warn(`Image pool full (${IMAGE_POOL_CONFIG.MAX_IMAGES}), skipping "${file.name}"`);
         results.skipped++;
         continue;
       }
 
-      const processed = await processUploadedFile(file, [...existingHashes, ...results.added.map((e) => {
-        if (e.hash) {
-          try { return BigInt('0x' + e.hash); } catch (_) { return 0n; }
-        }
-        return 0n;
-      }).filter((h) => h !== 0n)]);
+      const processed = await processUploadedFile(file, existingHashes);
 
       if (!processed) {
         results.skipped++;
+        continue;
+      }
+      if (processed.duplicate) {
+        results.duplicates++;
         continue;
       }
 
@@ -3105,6 +3575,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
       _meta.entries.push(entry);
       results.added.push(entry);
+      if (entry.hash !== null && entry.hash !== undefined && entry.hash !== '') {
+        try { existingHashes.push(BigInt('0x' + entry.hash)); } catch (_) { /* noop */ }
+      }
       info(`Image "${file.name}" added to pool (id=${id}, ${processed.width}×${processed.height})`);
     }
 
@@ -3148,12 +3621,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // 3. Build existing hashes for dedup
     const existingHashes = _meta.entries
       .map((e) => {
-        if (e.hash) {
+        if (e.hash !== null && e.hash !== undefined && e.hash !== '') {
           try { return BigInt('0x' + e.hash); } catch (_) { return null; }
         }
         return null;
       })
-      .filter(Boolean);
+      .filter((h) => h !== null);
 
     // 4. Decode, compress, dHash
     return new Promise((resolve) => {
@@ -3167,9 +3640,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const { dataUrl: compressed, width, height, cropRect } = await smartCropToStandard(img);
 
         // Compress original for quota-friendly storage
-        let origDataUrl;
+        let origDataUrl = null;
+        let storedOrigW = img.naturalWidth;
+        let storedOrigH = img.naturalHeight;
+        let scaledCropRect = cropRect;
         try {
-          origDataUrl = await compressOriginal(dataUrl);
+          const comp = await compressOriginal(dataUrl);
+          origDataUrl = comp.dataUrl;
+          storedOrigW = comp.width;
+          storedOrigH = comp.height;
+          if (cropRect && img.naturalWidth > 0 && img.naturalHeight > 0
+              && (storedOrigW !== img.naturalWidth || storedOrigH !== img.naturalHeight)) {
+            const rx = storedOrigW / img.naturalWidth;
+            const ry = storedOrigH / img.naturalHeight;
+            scaledCropRect = {
+              x: Math.round(cropRect.x * rx),
+              y: Math.round(cropRect.y * ry),
+              w: Math.max(1, Math.round(cropRect.w * rx)),
+              h: Math.max(1, Math.round(cropRect.h * ry)),
+            };
+          }
         } catch (e) {
           warn(`Failed to compress original for "${name}":`, e);
           origDataUrl = null;
@@ -3191,14 +3681,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const entry = {
           id,
           name,
-          hash: hash ? hash.toString(16) : null,
+          hash: hash !== null ? hash.toString(16) : null,
           size: compressed.length,
           width,
           height,
           addedAt: Date.now(),
-          cropParams: (cropRect && origDataUrl) ? cropRect : null,
-          origWidth: img.naturalWidth,
-          origHeight: img.naturalHeight,
+          cropParams: (scaledCropRect && origDataUrl) ? scaledCropRect : null,
+          origWidth: storedOrigW,
+          origHeight: storedOrigH,
         };
 
         // Persist cropped image (must succeed)
@@ -6497,6 +6987,220 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     display: flex;
     align-items: center;
   }
+
+  /* ================================================================
+   * Study Limit (单次刷课限额)
+   * ================================================================ */
+
+  .bfw-limit-box {
+    margin: 2px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bfw-limit-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-limit-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-limit-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #89b4fa;
+  }
+
+  .bfw-limit-seg {
+    display: inline-flex;
+    background: #181825;
+    border: 1px solid #313244;
+    border-radius: 5px;
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .bfw-limit-seg-btn {
+    background: transparent;
+    border: none;
+    color: #a6adc8;
+    font-size: 10px;
+    padding: 3px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+    line-height: 1.2;
+  }
+
+  .bfw-limit-seg-btn:hover {
+    color: #cdd6f4;
+  }
+
+  .bfw-limit-seg-btn.active {
+    background: #89b4fa;
+    color: #1e1e2e;
+    font-weight: 600;
+  }
+
+  .bfw-limit-config {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .bfw-limit-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
+  .bfw-limit-input-prefix {
+    flex-shrink: 0;
+  }
+
+  .bfw-limit-input {
+    width: 68px;
+    padding: 3px 6px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+    outline: none;
+  }
+
+  .bfw-limit-input:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-unit {
+    color: #cdd6f4;
+    font-size: 11px;
+  }
+
+  .bfw-limit-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .bfw-limit-preset-btn {
+    background: #313244;
+    border: 1px solid transparent;
+    color: #bac2de;
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+
+  .bfw-limit-preset-btn:hover {
+    background: #45475a;
+    color: #cdd6f4;
+  }
+
+  .bfw-limit-preset-btn.active {
+    background: rgba(137, 180, 250, 0.18);
+    border-color: #89b4fa;
+    color: #89b4fa;
+    font-weight: 600;
+  }
+
+  .bfw-limit-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 6px;
+    border-top: 1px dashed #313244;
+  }
+
+  .bfw-limit-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-limit-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+  }
+
+  .bfw-limit-progress.is-active .bfw-limit-label {
+    color: #89b4fa;
+  }
+
+  .bfw-limit-progress.is-reached .bfw-limit-label {
+    color: #a6e3a1;
+  }
+
+  .bfw-limit-reset {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: transparent;
+    border: 1px solid #45475a;
+    color: #a6adc8;
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: color 0.15s, border-color 0.15s;
+  }
+
+  .bfw-limit-reset .bfw-icon {
+    width: 10px;
+    height: 10px;
+  }
+
+  .bfw-limit-reset:hover {
+    color: #cdd6f4;
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-bar-track {
+    height: 4px;
+    background: #181825;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .bfw-limit-bar-fill {
+    height: 100%;
+    background: #89b4fa;
+    border-radius: 2px;
+    transition: width 0.3s ease;
+  }
+
+  .bfw-limit-progress.is-reached .bfw-limit-bar-fill {
+    background: #a6e3a1;
+  }
+
+  .bfw-limit-detail {
+    font-size: 10px;
+    color: #a6adc8;
+  }
 `;
 
   /**
@@ -7017,11 +7721,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     fallback: 'fp-tier-fallback',
   };
 
-  /** Escape HTML text. */
+  /** Escape HTML text & attribute values. */
   function esc(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   // ---------------------------------------------------------------------------
@@ -7857,6 +8564,104 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           : '动态权重: 关 — 所有图片等概率随机选取';
       }
     });
+
+    // ---- Study limit controls (none / lessons / minutes) ----
+    bindStudyLimit(panel);
+  }
+
+  /**
+   * Bind study limit mode selector, numeric input, quick presets, and reset button.
+   * @param {HTMLElement} panel
+   */
+  function bindStudyLimit(panel) {
+    const segBtns = panel.querySelectorAll('.bfw-limit-seg-btn');
+    const configEl = panel.querySelector('#bfw-limit-config');
+    const inputEl = panel.querySelector('#bfw-limit-value');
+    const unitEl = panel.querySelector('#bfw-limit-unit');
+    const presetsEl = panel.querySelector('#bfw-limit-presets');
+    const resetBtn = panel.querySelector('#bfw-limit-reset');
+
+    if (!segBtns.length || !configEl || !inputEl || !unitEl || !presetsEl) return;
+
+    function renderLimitControls() {
+      const mode = getSetting('studyLimitMode', 'none');
+      segBtns.forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.limitMode === mode);
+      });
+
+      if (mode === 'none') {
+        configEl.style.display = 'none';
+        return;
+      }
+
+      configEl.style.display = '';
+      const isLessons = mode === 'lessons';
+      const currentVal = normalizeLimitValue(
+        mode,
+        getSetting(
+          isLessons ? 'studyLimitLessons' : 'studyLimitMinutes',
+          isLessons ? STUDY_LIMIT_CONFIG.DEFAULT_LESSONS : STUDY_LIMIT_CONFIG.DEFAULT_MINUTES,
+        ),
+      );
+
+      inputEl.min = String(isLessons ? STUDY_LIMIT_CONFIG.MIN_LESSONS : STUDY_LIMIT_CONFIG.MIN_MINUTES);
+      inputEl.max = String(isLessons ? STUDY_LIMIT_CONFIG.MAX_LESSONS : STUDY_LIMIT_CONFIG.MAX_MINUTES);
+      inputEl.value = String(currentVal);
+      unitEl.textContent = isLessons ? '节' : '分钟';
+
+      const presets = isLessons ? STUDY_LIMIT_CONFIG.LESSON_PRESETS : STUDY_LIMIT_CONFIG.MINUTE_PRESETS;
+      presetsEl.textContent = '';
+      for (const val of presets) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `bfw-limit-preset-btn${val === currentVal ? ' active' : ''}`;
+        btn.textContent = isLessons ? `${val} 节` : `${val} 分钟`;
+        btn.addEventListener('click', () => {
+          setSetting(isLessons ? 'studyLimitLessons' : 'studyLimitMinutes', val);
+        });
+        presetsEl.appendChild(btn);
+      }
+    }
+
+    function commitInputValue() {
+      const mode = getSetting('studyLimitMode', 'none');
+      if (mode !== 'lessons' && mode !== 'minutes') return;
+      const clamped = normalizeLimitValue(mode, inputEl.value);
+      inputEl.value = String(clamped);
+      setSetting(mode === 'lessons' ? 'studyLimitLessons' : 'studyLimitMinutes', clamped);
+      renderLimitControls();
+    }
+
+    segBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.limitMode;
+        if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes') {
+          setSetting('studyLimitMode', nextMode);
+        }
+      });
+    });
+
+    inputEl.addEventListener('change', commitInputValue);
+    inputEl.addEventListener('blur', commitInputValue);
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitInputValue();
+        inputEl.blur();
+      }
+    });
+
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        panel.dispatchEvent(new CustomEvent('bfw:reset-study-limit', { bubbles: true }));
+      });
+    }
+
+    onChange('studyLimitMode', renderLimitControls);
+    onChange('studyLimitLessons', renderLimitControls);
+    onChange('studyLimitMinutes', renderLimitControls);
+
+    renderLimitControls();
   }
 
   /**
@@ -8650,7 +9455,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     });
 
-    // Cancel
+    // Header × close button & Cancel button
+    const closeBtn = modal.querySelector('.bfw-ce-close');
+    if (closeBtn) closeBtn.addEventListener('click', () => closeCropEditor());
     const cancelBtn = modal.querySelector('.bfw-ce-btn-cancel');
     cancelBtn.addEventListener('click', () => closeCropEditor());
 
@@ -9001,11 +9808,6 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     const data = getDailyTrendData(7);
 
-    // Skip redraw if data hasn't changed (optimization for frequent refreshStats calls)
-    const dataKey = JSON.stringify(data.map(d => [d.duration, d.lessons]));
-    if (_lastChartDataKey === dataKey) return;
-    _lastChartDataKey = dataKey;
-
     const ctx = canvas.getContext('2d');
 
     // Set canvas size (2x for retina)
@@ -9015,6 +9817,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // Parent is hidden (display:none) — skip and don't cache, so the next call
     // after the panel is expanded draws correctly.
     if (cssWidth === 0) return;
+
+    // Skip redraw if data hasn't changed (only cache after confirming visible width)
+    const dataKey = JSON.stringify(data.map(d => [d.duration, d.lessons]));
+    if (_lastChartDataKey === dataKey) return;
+    _lastChartDataKey = dataKey;
 
     canvas.width = cssWidth * dpr;
     canvas.height = 140 * dpr;
@@ -9129,13 +9936,20 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     drawLineSeries(durationPoints, '#89b4fa', durationGradient);
 
     // Draw dots only (no labels)
+    function toRgba(hexColor, alpha) {
+      const m = /^#([0-9a-f]{6})$/i.exec(hexColor);
+      if (!m) return hexColor;
+      const n = parseInt(m[1], 16);
+      return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+    }
+
     function drawDots(points, color) {
       points.forEach((p) => {
         const active = p.value > 0;
         if (active) {
           ctx.beginPath();
           ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
-          ctx.fillStyle = color.replace(')', ', 0.15)').replace('rgb', 'rgba');
+          ctx.fillStyle = toRgba(color, 0.15);
           ctx.fill();
         }
         ctx.beginPath();
@@ -9782,11 +10596,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         videoReplace: getSetting('videoReplace', true),
         autoCompare: getSetting('autoCompare', true),
         autoCourse: getSetting('autoCourse', false),
+        studyLimitMode: getSetting('studyLimitMode', 'none'),
+        studyLimitLessons: getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS),
+        studyLimitMinutes: getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES),
         disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
         dynamicWeight: getSetting('dynamicWeight', true),
       };
       zip.file('settings.json', JSON.stringify(settings));
-      manifestSections.settings = { count: 6 };
+      manifestSections.settings = { count: Object.keys(settings).length };
       onProgress?.('settings', 100, '设置已导出');
     }
 
@@ -9918,8 +10735,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {File} file - The .zip backup file
    * @returns {Promise<{ manifest: Object, zip: JSZip, errors: string[], valid: boolean }>}
    */
+  const MAX_BACKUP_FILE_BYTES = 50 * 1024 * 1024; // 50 MB guard against oversized/crafted ZIPs
+  const MAX_BACKUP_ZIP_ENTRIES = 500;
+  const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
   async function parseBackupFile(file) {
     const errors = [];
+
+    if (file && typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
+      errors.push(`备份文件过大 (${(file.size / 1024 / 1024).toFixed(1)} MB)，超过 50 MB 限制`);
+      return { manifest: null, zip: null, errors, valid: false };
+    }
 
     // Basic file type check
     if (!file.name.endsWith('.zip') && file.type !== 'application/zip' && file.type !== 'application/x-zip-compressed') {
@@ -9933,6 +10759,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       zip = await JSZip.loadAsync(file);
     } catch (e) {
       errors.push('无法解析备份文件 — 文件可能已损坏或不是有效的 ZIP 格式');
+      return { manifest: null, zip: null, errors, valid: false };
+    }
+
+    if (Object.keys(zip.files).length > MAX_BACKUP_ZIP_ENTRIES) {
+      errors.push(`备份文件条目数异常 (${Object.keys(zip.files).length})，已拒绝解析`);
       return { manifest: null, zip: null, errors, valid: false };
     }
 
@@ -10035,34 +10866,37 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     }
 
-    // Merge courses: max completedCount, max lastStudy
-    const mergedCourses = { ...(existing.courses || {}) };
+    // Merge courses: max completedCount, max lastStudy (guard against __proto__ pollution)
+    const mergedCourses = Object.assign(Object.create(null), existing.courses || {});
     for (const [courseId, incomingCourse] of Object.entries(incoming.courses || {})) {
-      if (mergedCourses[courseId]) {
+      if (FORBIDDEN_KEYS.has(courseId) || !incomingCourse || typeof incomingCourse !== 'object') continue;
+      const ic = /** @type {Object} */ (incomingCourse);
+      if (Object.prototype.hasOwnProperty.call(mergedCourses, courseId)) {
         const ec = mergedCourses[courseId];
-        const ic = /** @type {Object} */ (incomingCourse);
         // Build a new object instead of mutating the existing reference
         const ecSessions = new Set([...(ec.sessions || [])]);
         for (const sid of (ic.sessions || [])) ecSessions.add(sid);
+        const validFirst = [ec.firstStudy, ic.firstStudy].filter((v) => typeof v === 'number' && v > 0);
         mergedCourses[courseId] = {
           name: ec.name || ic.name,
           totalLessons: Math.max(ec.totalLessons || 0, ic.totalLessons || 0),
           completedCount: Math.max(ec.completedCount || 0, ic.completedCount || 0),
           lastStudy: Math.max(ec.lastStudy || 0, ic.lastStudy || 0),
-          firstStudy: ec.firstStudy || ic.firstStudy || Date.now(),
+          firstStudy: validFirst.length > 0 ? Math.min(...validFirst) : Date.now(),
           sessions: [...ecSessions],
         };
       } else {
         mergedCourses[courseId] = { ...ic };
       }
     }
+    const safeCourses = { ...mergedCourses };
 
-    debug(`Progress merge: ${addedSessions} new sessions added, ${Object.keys(mergedCourses).length} total courses`);
+    debug(`Progress merge: ${addedSessions} new sessions added, ${Object.keys(safeCourses).length} total courses`);
 
     return {
       version: existing.version || incoming.version || 1,
       sessions: mergedSessions,
-      courses: mergedCourses,
+      courses: safeCourses,
       lastSync: Date.now(),
     };
   }
@@ -10087,12 +10921,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const raw = await zip.file('settings.json').async('text');
         const data = JSON.parse(raw);
         let count = 0;
-        const keys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
-        for (const key of keys) {
-          if (key in data) {
+        const boolKeys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
+        for (const key of boolKeys) {
+          if (key in data && typeof data[key] === 'boolean') {
             setSetting(key, data[key]);
             count++;
           }
+        }
+        if (typeof data.studyLimitMode === 'string' && ['none', 'lessons', 'minutes'].includes(data.studyLimitMode)) {
+          setSetting('studyLimitMode', data.studyLimitMode);
+          count++;
+        }
+        if (typeof data.studyLimitLessons === 'number' && Number.isFinite(data.studyLimitLessons)) {
+          const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_LESSONS, Math.max(STUDY_LIMIT_CONFIG.MIN_LESSONS, Math.round(data.studyLimitLessons)));
+          setSetting('studyLimitLessons', clamped);
+          count++;
+        }
+        if (typeof data.studyLimitMinutes === 'number' && Number.isFinite(data.studyLimitMinutes)) {
+          const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
+          setSetting('studyLimitMinutes', clamped);
+          count++;
         }
         results.settings = { imported: count };
         onProgress?.('settings', 100, `已导入 ${count} 项设置`);
@@ -10110,7 +10958,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const incoming = JSON.parse(raw);
 
         if (strategies.progress === 'replace') {
-          await clearAllProgress();
+          // Write directly over PROGRESS_TRACKER_KEY so a storage failure never wipes existing progress
           await getStorageAdapter().set(PROGRESS_TRACKER_KEY, JSON.stringify(incoming));
           results.progress = {
             sessions: (incoming.sessions || []).length,
@@ -10161,41 +11009,47 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
           /** Successfully imported entries (in order, excluding skipped). */
           const importedEntries = [];
-          for (let i = 0; i < incomingCount; i++) {
+          for (let i = 0; i < incomingCount && importedEntries.length < IMAGE_POOL_CONFIG.MAX_IMAGES; i++) {
             const entry = incomingEntries[i];
+            if (!entry || !Number.isInteger(entry.id) || entry.id < 0) {
+              warn(`Invalid entry id at index ${i}, skipping`);
+              continue;
+            }
 
-            // Read cropped JPEG from ZIP as base64, then build a valid data URI.
-            // Using async('blob') loses the MIME type (JSZip produces
-            // application/octet-stream), which causes the data:image/ prefix
-            // check to fail.  async('base64') avoids this entirely.
             const croppedFile = zip.file(`images/${entry.id}_cropped.jpg`);
             if (!croppedFile) {
               warn(`Missing cropped image for entry ${entry.id}, skipping`);
               continue;
             }
 
-            const croppedBase64 = await croppedFile.async('base64');
-            const croppedDataUrl = 'data:image/jpeg;base64,' + croppedBase64;
+            try {
+              const croppedBase64 = await croppedFile.async('base64');
+              const croppedDataUrl = 'data:image/jpeg;base64,' + croppedBase64;
 
-            // Store cropped image
-            const imgKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + entry.id;
-            await adapter.set(imgKey, croppedDataUrl);
+              // Store cropped image
+              const imgKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + entry.id;
+              await adapter.set(imgKey, croppedDataUrl);
 
-            // Original image (optional)
-            const origFile = zip.file(`images/${entry.id}_original.jpg`);
-            if (origFile) {
-              try {
-                const origBase64 = await origFile.async('base64');
-                const origDataUrl = 'data:image/jpeg;base64,' + origBase64;
-                const origKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + 'orig_' + entry.id;
-                await adapter.set(origKey, origDataUrl);
-              } catch (_) {
-                // Original is best-effort
-                debug(`No original image for entry ${entry.id}, skipping`);
+              // Original image (optional)
+              let hasOrig = false;
+              const origFile = zip.file(`images/${entry.id}_original.jpg`);
+              if (origFile) {
+                try {
+                  const origBase64 = await origFile.async('base64');
+                  const origDataUrl = 'data:image/jpeg;base64,' + origBase64;
+                  const origKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + 'orig_' + entry.id;
+                  await adapter.set(origKey, origDataUrl);
+                  hasOrig = true;
+                } catch (_) {
+                  debug(`No original image for entry ${entry.id}, skipping`);
+                }
               }
+
+              importedEntries.push(hasOrig ? entry : { ...entry, cropParams: null });
+            } catch (imgErr) {
+              warn(`Failed to import image ${entry.id} (possible quota limit), skipping:`, imgErr);
             }
 
-            importedEntries.push(entry);
             onProgress?.('imagePool',
               Math.round((i + 1) / incomingCount * 100),
               `正在导入图片 (${i + 1}/${incomingCount})...`,
@@ -10215,8 +11069,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           // Persist stats (filter to imported entries)
           const importedIds = new Set(importedEntries.map(e => e.id));
           const filteredStats = {};
-          for (const [idStr, stat] of Object.entries(incomingStats)) {
-            if (importedIds.has(Number(idStr))) {
+          for (const [idStr, stat] of Object.entries(incomingStats || {})) {
+            if (!FORBIDDEN_KEYS.has(idStr) && importedIds.has(Number(idStr))) {
               filteredStats[idStr] = stat;
             }
           }
@@ -10231,8 +11085,6 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           };
         } else {
           // merge strategy
-          const existingEntries = listEntries();
-          const existingIds = new Set(existingEntries.map(e => e.id));
           const adapter = getStorageAdapter();
 
           // Load existing meta to get nextId
@@ -10240,21 +11092,31 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           const existingMeta = rawMeta ? JSON.parse(rawMeta) : { nextId: 0, entries: [] };
           let nextId = existingMeta.nextId || 0;
 
-          const mergedEntries = [...existingMeta.entries || []];
+          const mergedEntries = [...(existingMeta.entries || [])];
           const mergedStats = { ...getAllStats() };
 
           let added = 0;
           let skipped = 0;
 
           for (let i = 0; i < incomingCount; i++) {
+            if (mergedEntries.length >= IMAGE_POOL_CONFIG.MAX_IMAGES) {
+              skipped += incomingCount - i;
+              break;
+            }
+
             const entry = incomingEntries[i];
-            const newId = nextId++;
+            if (!entry || !Number.isInteger(entry.id) || entry.id < 0) {
+              skipped++;
+              continue;
+            }
 
             const croppedFile = zip.file(`images/${entry.id}_cropped.jpg`);
             if (!croppedFile) {
               skipped++;
               continue;
             }
+
+            const newId = nextId++;
 
             try {
               const croppedBase64 = await croppedFile.async('base64');
@@ -10294,9 +11156,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
                 origHeight: entry.origHeight || 0,
               });
 
-              // Merge stats
-              if (incomingStats[String(entry.id)]) {
-                mergedStats[String(newId)] = incomingStats[String(entry.id)];
+              // Merge stats (guard against prototype lookup)
+              const idKey = String(entry.id);
+              if (incomingStats && Object.prototype.hasOwnProperty.call(incomingStats, idKey)) {
+                mergedStats[String(newId)] = incomingStats[idKey];
               }
 
               added++;
@@ -10367,6 +11230,43 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   function updateCourseProgress(data) {
     courseProgressData = { ...data };
     refreshCourseProgress();
+  }
+
+  /**
+   * Update the study-limit progress/status block inside the panel.
+   * @param {{
+   *   mode: 'none'|'lessons'|'minutes',
+   *   active: boolean,
+   *   reached: boolean,
+   *   pct: number,
+   *   label: string,
+   *   detail: string,
+   *   canReset: boolean,
+   * }} snapshot
+   */
+  function updateStudyLimitUI(snapshot) {
+    if (!panelEl || !snapshot) return;
+    const box = panelEl.querySelector('#bfw-limit-progress');
+    if (!box) return;
+
+    const visible = snapshot.mode !== 'none' || snapshot.reached;
+    box.style.display = visible ? '' : 'none';
+    if (!visible) return;
+
+    box.classList.toggle('is-active', Boolean(snapshot.active));
+    box.classList.toggle('is-reached', Boolean(snapshot.reached));
+
+    const labelEl = panelEl.querySelector('#bfw-limit-label');
+    if (labelEl) setTextIfChanged(labelEl, snapshot.label || '');
+
+    const detailEl = panelEl.querySelector('#bfw-limit-detail');
+    if (detailEl) setTextIfChanged(detailEl, snapshot.detail || '');
+
+    const barFill = panelEl.querySelector('#bfw-limit-bar-fill');
+    if (barFill) setStyleIfChanged(barFill, 'width', `${Math.min(100, Math.max(0, snapshot.pct || 0))}%`);
+
+    const resetBtn = panelEl.querySelector('#bfw-limit-reset');
+    if (resetBtn) resetBtn.style.display = snapshot.canReset ? '' : 'none';
   }
 
   /** Cached last-written DOM values — avoids redundant DOM mutations. */
@@ -10538,12 +11438,24 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // Empty placeholder
     if (emptyEl) emptyEl.style.display = count === 0 ? 'block' : 'none';
 
-    // Thumbnails — incremental update: only rebuild if count changed
-    const currentThumbs = thumbsEl.querySelectorAll('.bfw-pool-thumb');
-    if (currentThumbs.length !== count) {
+    // Thumbnails — rebuild whenever entry IDs or count changed, and recreate
+    // the empty placeholder if it was previously detached by innerHTML = ''.
+    const currentThumbs = Array.from(thumbsEl.querySelectorAll('.bfw-pool-thumb'));
+    const currentIds = currentThumbs.map((el) => Number(el.dataset.id));
+    const nextIds = entries.map((e) => e.id);
+    const needsRebuild = currentIds.length !== nextIds.length
+      || currentIds.some((id, i) => id !== nextIds[i])
+      || (count === 0 && !emptyEl);
+
+    if (needsRebuild) {
       thumbsEl.innerHTML = '';
       if (count === 0) {
-        thumbsEl.appendChild(emptyEl || document.createElement('div'));
+        const placeholder = emptyEl || document.createElement('div');
+        placeholder.className = 'bfw-pool-empty';
+        placeholder.id = 'bfw-pool-empty';
+        placeholder.textContent = '暂无图片 — 点击上方上传';
+        placeholder.style.display = 'block';
+        thumbsEl.appendChild(placeholder);
       } else {
         for (const entry of entries) {
           const thumb = createThumbElement(entry);
@@ -10636,9 +11548,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {string}
    */
   function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   /**
@@ -10825,16 +11740,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // Footer left — compat version display
   // ---------------------------------------------------------------------------
 
+  function isSafeHttpUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+  }
+
   function buildFooterLeftHtml(compatInfo) {
     const iconSvg = icons[compatInfo.iconKey] || icons.versionMissing;
+    const safeColor = /^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]+$/.test(compatInfo.color || '') ? compatInfo.color : '#a6adc8';
+    const safeMsg = escapeHtml(compatInfo.message || '');
 
     if (compatInfo.pageVersion) {
-      return `<span class="bfw-footer-compat" style="color: ${compatInfo.color}" title="${compatInfo.message}">${iconSvg}</span>
+      return `<span class="bfw-footer-compat" style="color: ${safeColor}" title="${safeMsg}">${iconSvg}</span>
        <span class="bfw-footer-version">v${SCRIPT_VERSION}</span>
        <span class="bfw-footer-sep">|</span>
-       <span class="bfw-footer-page">页面 v${compatInfo.pageVersion}</span>`;
+       <span class="bfw-footer-page">页面 v${escapeHtml(compatInfo.pageVersion)}</span>`;
     }
-    return `<span class="bfw-footer-compat" style="color: ${compatInfo.color}" title="${compatInfo.message}">${iconSvg}</span>
+    return `<span class="bfw-footer-compat" style="color: ${safeColor}" title="${safeMsg}">${iconSvg}</span>
        <span class="bfw-footer-version">v${SCRIPT_VERSION}</span>`;
   }
 
@@ -10906,11 +11827,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     // ---- Version badge — clickable when releaseUrl exists ----
     const versionBadge = card.querySelector('.version-badge');
-    if (result.releaseUrl) {
+    if (isSafeHttpUrl(result.releaseUrl)) {
       const link = document.createElement('a');
       link.className = 'bfw-version-badge-link';
       link.href = result.releaseUrl;
       link.target = '_blank';
+      link.rel = 'noopener noreferrer';
       link.title = '查看发布说明';
       link.innerHTML = `${icons.tag} <span class="bfw-latest-ver"></span>`;
       link.querySelector('.bfw-latest-ver').textContent = `v${result.latestVersion}`;
@@ -10918,7 +11840,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     } else {
       const span = document.createElement('span');
       span.className = 'bfw-version-badge-link';
-      span.innerHTML = `${icons.tag} <span class="bfw-latest-ver">v${result.latestVersion}</span>`;
+      span.innerHTML = `${icons.tag} <span class="bfw-latest-ver"></span>`;
+      span.querySelector('.bfw-latest-ver').textContent = `v${result.latestVersion}`;
       versionBadge.appendChild(span);
     }
 
@@ -10957,38 +11880,45 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       });
     }
 
-    // ---- Button bindings ----
+    // ---- Button bindings & unified cleanup ----
+    let onOutside = null;
+    let closed = false;
+    const closeCard = () => {
+      if (closed) return;
+      closed = true;
+      if (onOutside) {
+        document.removeEventListener('click', onOutside);
+        onOutside = null;
+      }
+      card.remove();
+    };
 
     // Close button
-    card.querySelector('.bfw-update-card-close').addEventListener('click', () => {
-      card.remove();
-    });
+    card.querySelector('.bfw-update-card-close').addEventListener('click', closeCard);
 
     // Install button
     card.querySelector('.bfw-update-install-btn').addEventListener('click', () => {
-      if (result.downloadUrl) window.open(result.downloadUrl, '_blank');
-      card.remove();
+      if (isSafeHttpUrl(result.downloadUrl)) window.open(result.downloadUrl, '_blank', 'noopener,noreferrer');
+      closeCard();
     });
 
     // Ignore button
     card.querySelector('.bfw-update-ignore-btn').addEventListener('click', () => {
       onIgnore();
-      card.remove();
+      closeCard();
     });
 
     // Recheck button
     card.querySelector('.bfw-update-recheck-btn').addEventListener('click', () => {
       onRecheck();
-      card.remove();
+      closeCard();
     });
 
     // Click outside to close
     setTimeout(() => {
-      const onOutside = (e) => {
-        if (!card.contains(e.target)) {
-          card.remove();
-          document.removeEventListener('click', onOutside);
-        }
+      if (closed || !card.isConnected) return;
+      onOutside = (e) => {
+        if (!card.contains(e.target)) closeCard();
       };
       document.addEventListener('click', onOutside);
     }, 0);
@@ -11242,6 +12172,35 @@ https://github.com/nodeca/pako/blob/main/LICENSE
               <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-auto-course" />
               <span class="bfw-toggle-slider"></span>
             </label>
+          </div>
+
+          <div class="bfw-limit-box" id="bfw-limit-box">
+            <div class="bfw-limit-header">
+              <span class="bfw-limit-title">${icons.clock} 单次刷课限额</span>
+              <div class="bfw-limit-seg" role="group" aria-label="刷课限额模式">
+                <button type="button" class="bfw-limit-seg-btn active" data-limit-mode="none">不限</button>
+                <button type="button" class="bfw-limit-seg-btn" data-limit-mode="lessons">按节数</button>
+                <button type="button" class="bfw-limit-seg-btn" data-limit-mode="minutes">按时长</button>
+              </div>
+            </div>
+            <div class="bfw-limit-config" id="bfw-limit-config" style="display: none;">
+              <div class="bfw-limit-input-row">
+                <span class="bfw-limit-input-prefix">本次目标</span>
+                <input type="number" class="bfw-limit-input" id="bfw-limit-value" min="1" max="999" step="1" value="3" />
+                <span class="bfw-limit-unit" id="bfw-limit-unit">节</span>
+              </div>
+              <div class="bfw-limit-presets" id="bfw-limit-presets"></div>
+            </div>
+            <div class="bfw-limit-progress" id="bfw-limit-progress" style="display: none;">
+              <div class="bfw-limit-progress-head">
+                <span class="bfw-limit-label" id="bfw-limit-label"></span>
+                <button type="button" class="bfw-limit-reset" id="bfw-limit-reset" title="重置本次计数" style="display: none;">${icons.refresh} 重置</button>
+              </div>
+              <div class="bfw-limit-bar-track">
+                <div class="bfw-limit-bar-fill" id="bfw-limit-bar-fill" style="width: 0%"></div>
+              </div>
+              <div class="bfw-limit-detail" id="bfw-limit-detail"></div>
+            </div>
           </div>
 
           <div class="bfw-setting-row" data-setting="disableVisibilityCheck">
@@ -11563,7 +12522,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       btnPrimary.disabled = !(s || p || im);
 
       const est = estimateExportSize({ settings: s, progress: p, imagePool: im });
-      if (s) sizeProgress.textContent = formatSize(est.progress);
+      if (p) sizeProgress.textContent = formatSize(est.progress);
       else sizeProgress.textContent = '--';
       if (im) sizeImages.textContent = formatSize(est.imagePool);
       else sizeImages.textContent = '--';
@@ -12096,8 +13055,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   /**
    * Create a silent audio track using the Web Audio API.
-   * Reuses a single AudioContext across all calls to avoid resource leaks.
-   * @returns {MediaStreamTrack|null}
+   * Reuses a single AudioContext across all calls and returns a cleanup handle
+   * so oscillator/gain nodes are stopped and disconnected when the stream ends.
+   * @returns {{ track: MediaStreamTrack, cleanup: () => void }|null}
    */
   function createSilentAudioTrack() {
     try {
@@ -12106,7 +13066,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
       // Resume if suspended (browsers may suspend inactive contexts)
       if (_cachedAudioCtx.state === 'suspended') {
-        _cachedAudioCtx.resume();
+        _cachedAudioCtx.resume().catch(() => { /* ignore autoplay policy rejection */ });
       }
       const oscillator = _cachedAudioCtx.createOscillator();
       const gain = _cachedAudioCtx.createGain();
@@ -12118,11 +13078,18 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       gain.connect(dest);
       oscillator.start();
 
+      const cleanup = () => {
+        try { oscillator.stop(); } catch (_) { /* already stopped */ }
+        try { oscillator.disconnect(); } catch (_) { /* noop */ }
+        try { gain.disconnect(); } catch (_) { /* noop */ }
+      };
+
       const tracks = dest.stream.getAudioTracks();
       if (tracks.length > 0) {
         debug('Video interceptor: created silent audio track');
-        return tracks[0];
+        return { track: tracks[0], cleanup };
       }
+      cleanup();
       return null;
     } catch (e) {
       debug('Video interceptor: could not create silent audio track:', e);
@@ -12265,28 +13232,49 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     // Add silent audio track if audio was requested
+    let audioCleanup = null;
     if (constraints?.audio) {
-      const audioTrack = createSilentAudioTrack();
-      if (audioTrack) {
-        stream.addTrack(audioTrack);
+      const audioRes = createSilentAudioTrack();
+      if (audioRes) {
+        stream.addTrack(audioRes.track);
+        audioCleanup = audioRes.cleanup;
       }
     }
 
-    // Clean up when the stream ends
+    // Idempotent teardown — handles BOTH involuntary 'ended' events AND
+    // programmatic track.stop() calls (which per W3C spec do NOT fire 'ended').
+    let tornDown = false;
+    const teardownStream = () => {
+      if (tornDown) return;
+      tornDown = true;
+      debug('Video interceptor: fake stream torn down, cleaning up');
+      cleanupState(state);
+      if (audioCleanup) {
+        audioCleanup();
+        audioCleanup = null;
+      }
+      activeStreams.delete(stream);
+      activeStreamSet.delete(stream);
+      streamConstraints.delete(stream);
+      _activeStreamCount = Math.max(0, _activeStreamCount - 1);
+      if (_activeStreamCount === 0) {
+        _fakeStreamActive = false;
+        debug('Video interceptor: no more active fake streams, clearing flag');
+      }
+    };
+
     const videoTracks = stream.getVideoTracks();
     if (videoTracks.length > 0) {
-      videoTracks[0].addEventListener('ended', () => {
-        debug('Video interceptor: fake stream track ended, cleaning up');
-        cleanupState(state);
-        activeStreams.delete(stream);
-        activeStreamSet.delete(stream);
-        streamConstraints.delete(stream);
-        _activeStreamCount = Math.max(0, _activeStreamCount - 1);
-        if (_activeStreamCount === 0) {
-          _fakeStreamActive = false;
-          debug('Video interceptor: no more active fake streams, clearing flag');
+      const vTrack = videoTracks[0];
+      vTrack.addEventListener('ended', teardownStream);
+      const origStop = vTrack.stop.bind(vTrack);
+      vTrack.stop = () => {
+        try {
+          origStop();
+        } finally {
+          teardownStream();
         }
-      });
+      };
     }
 
     activeStreams.set(stream, state);
@@ -12438,14 +13426,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {Promise<MediaStream>} A new fake MediaStream
    */
   async function switchToFakeCamera(realStream, constraints) {
-    // Stop real stream tracks if provided
-    if (realStream) {
+    // Acquire the fake stream FIRST — if this throws, the real stream survives
+    const fakeStream = await createFakeStream(constraints, originalGetUserMedia);
+
+    // Now stop the previous real stream tracks
+    if (realStream && realStream !== fakeStream) {
       for (const track of realStream.getTracks()) {
         track.stop();
       }
     }
 
-    return createFakeStream(constraints, originalGetUserMedia);
+    return fakeStream;
   }
 
   /**
@@ -12521,17 +13512,25 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {(mutations: MutationRecord[]) => void} fn
    * @returns {() => void} unsubscribe function
    */
+  function ensureObserverAttached() {
+    if (_observer || _handlers.length === 0) return;
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', ensureObserverAttached, { once: true });
+      return;
+    }
+    const obs = new MutationObserver((mutations) => {
+      const snapshot = _handlers.slice();
+      for (let i = 0; i < snapshot.length; i++) {
+        try { snapshot[i](mutations); } catch (_) { /* isolate failures */ }
+      }
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+    _observer = obs;
+  }
+
   function registerBodyMutationHandler(fn) {
     _handlers.push(fn);
-
-    if (!_observer) {
-      _observer = new MutationObserver((mutations) => {
-        for (let i = 0; i < _handlers.length; i++) {
-          try { _handlers[i](mutations); } catch (_) { /* isolate failures */ }
-        }
-      });
-      _observer.observe(document.body, { childList: true, subtree: true });
-    }
+    ensureObserverAttached();
 
     return () => {
       const idx = _handlers.indexOf(fn);
@@ -12650,10 +13649,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * False for: idle, waiting_modal.
    */
   function isVerificationInFlight() {
-    return sequenceState === 'camera_opening'
-        || sequenceState === 'photo_taking'
-        || sequenceState === 'photo_taken'
-        || sequenceState === 'comparing';
+    return sequenceState === 'comparing' && compareAttempts < AUTO_CONFIG.RETRY_MAX_ATTEMPTS;
   }
 
   /**
@@ -12794,6 +13790,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   function clearSequence() {
     sequenceTimers.forEach(clearTimeout);
     sequenceTimers = [];
+    if (retryBackoffTimer) {
+      clearTimeout(retryBackoffTimer);
+      retryBackoffTimer = 0;
+    }
     transitionState('idle');
     compareRetries = 0;
     _lastCompareSubmittedAt = 0;
@@ -13336,30 +14336,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // 2. Compare-fail recovery
     if (sequenceState === 'comparing' && handleCompareFailRecovery(modal)) return true;
 
-    // 2b. Fresh-modal guard: when the state machine is stuck in any non-idle
-    //     state from a previous (possibly interrupted) sequence, but the DOM
-    //     shows a brand-new modal with camera or photo buttons, reset and
-    //     start over.  This recovers from two scenarios:
-    //
-    //       a) SPA navigation replaced the old modal while state was still
-    //          in-flight — the new modal appears with "开启摄像头";
-    //       b) handleCompareFailRecovery mis-fired on a slow-but-successful
-    //          compare (cooldown expired while server was still processing),
-    //          advancing state to camera_opening before the server closed
-    //          the modal — leaving state stuck when the next modal opens.
-    if (sequenceState !== 'idle' && sequenceState !== 'photo_taken') {
+    // 2b. Fresh-modal guard: only recover when a late state ('comparing' /
+    //     'photo_taking') sees a brand-new modal with "开启摄像头" again.
+    //     Never hijack 'waiting_modal', 'camera_opening', or active retry backoff.
+    if ((sequenceState === 'comparing' || sequenceState === 'photo_taking') && !retryBackoffTimer) {
       const freshCameraBtn = findButton(FACE_UI_SELECTORS.CAMERA_BTN, BTN_TEXT.CAMERA, modal);
-      const allPhotoBtns = modal.querySelectorAll(FACE_UI_SELECTORS.PHOTO_BTN);
-      let freshPhotoBtn = null;
-      for (const btn of allPhotoBtns) {
-        if (btnTextMatches(btn, BTN_TEXT.PHOTO) && !btnTextMatches(btn, BTN_TEXT.RETAKE)) { freshPhotoBtn = btn; break; }
-      }
-      if (freshCameraBtn || freshPhotoBtn) {
-        debug(`State is "${sequenceState}" but fresh modal detected (camera=${!!freshCameraBtn} photo=${!!freshPhotoBtn}) — resetting and restarting`);
+      if (freshCameraBtn) {
+        debug(`State is "${sequenceState}" but fresh modal with camera button detected — resetting and restarting`);
         clearSequence();
-        // Keep compareAttempts — it tracks failures within the same modal
-        // session.  Only the modal-close (success) or stopAutoProcessor
-        // should reset this counter.
         startModalSequence();
         return true;
       }
@@ -13419,7 +14403,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (retryBtn) {
       clickElement(retryBtn, '重试按钮');
       transitionState('waiting_modal');
-      setTimeout(() => clickCameraButton(), jitterMs(AUTO_CONFIG.RETRY_CAMERA_DELAY_MS, 0.35));
+      sequenceTimers.push(setTimeout(() => clickCameraButton(), jitterMs(AUTO_CONFIG.RETRY_CAMERA_DELAY_MS, 0.35)));
       return;
     }
 
@@ -13427,7 +14411,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (cameraBtn) {
       clickElement(cameraBtn, '开启摄像头');
       transitionState('camera_opening');
-      setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35));
+      sequenceTimers.push(setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35)));
       return;
     }
 
@@ -13437,7 +14421,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (btnTextMatches(btn, BTN_TEXT.PHOTO) && !btnTextMatches(btn, BTN_TEXT.RETAKE)) {
         clickElement(btn, '拍照');
         transitionState('photo_taking');
-        setTimeout(() => clickCompareButton(), jitterMs(AUTO_CONFIG.PHOTO_DELAY_MS, 0.3));
+        sequenceTimers.push(setTimeout(() => clickCompareButton(), jitterMs(AUTO_CONFIG.PHOTO_DELAY_MS, 0.3)));
         return;
       }
     }
@@ -13447,7 +14431,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (btnTextMatches(btn, BTN_TEXT.RETAKE)) {
         clickElement(btn, '重新拍照');
         transitionState('camera_opening');
-        setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35));
+        sequenceTimers.push(setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35)));
         return;
       }
     }
@@ -13455,6 +14439,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const compareBtn = findButton(FACE_UI_SELECTORS.COMPARE_BTN, BTN_TEXT.COMPARE, rootNode);
     if (compareBtn) {
       clickElement(compareBtn, '开始对比按钮');
+      transitionState('comparing');
+      _lastCompareSubmittedAt = Date.now();
       return;
     }
 
@@ -14059,8 +15045,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // State
   // ---------------------------------------------------------------------------
 
-  /** Whether the interceptor is currently active (installed & enforcing). */
-  let active = false;
+  /** Whether the interceptor is currently active (installed & enforcing).
+   *  Peeks persisted setting synchronously so document-start callers see the
+   *  user's preference immediately without waiting for DOMContentLoaded. */
+  let active = Boolean(getSetting('disableVisibilityCheck', false));
 
   /** Whether install() has ever been called (prevents double-install). */
   let installed = false;
@@ -14271,9 +15259,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // --- document.webkitHidden (legacy Safari/Chrome) ---
     try {
       if ('webkitHidden' in document) {
-        _originalWebkitHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'webkitHidden');
+        _originalWebkitHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'webkitHidden')
+          || Object.getOwnPropertyDescriptor(Document.prototype, 'webkitHidden');
         Object.defineProperty(document, 'webkitHidden', {
-          get: () => active ? false : (_originalWebkitHiddenDescriptor
+          get: () => active ? false : (_originalWebkitHiddenDescriptor?.get
             ? _originalWebkitHiddenDescriptor.get.call(document)
             : false),
           configurable: true,
@@ -14287,9 +15276,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // --- document.msHidden (legacy IE) ---
     try {
       if ('msHidden' in document) {
-        _originalMsHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'msHidden');
+        _originalMsHiddenDescriptor = Object.getOwnPropertyDescriptor(document, 'msHidden')
+          || Object.getOwnPropertyDescriptor(Document.prototype, 'msHidden');
         Object.defineProperty(document, 'msHidden', {
-          get: () => active ? false : (_originalMsHiddenDescriptor
+          get: () => active ? false : (_originalMsHiddenDescriptor?.get
             ? _originalMsHiddenDescriptor.get.call(document)
             : false),
           configurable: true,
@@ -14443,6 +15433,145 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   /** @type {string|null} Current course ID being tracked */
   let currentCourseId = null;
+
+  // ---- Study limit runtime helpers ----
+
+  /** @type {number} setInterval handle for 1-second timed-limit countdown */
+  let limitTimer = 0;
+
+  /** @type {string|null} Summary shown after a limit target is reached */
+  let lastLimitReachedSummary = null;
+
+  /** @type {boolean} Guard to avoid overwriting limit-reached status in onChange */
+  let stoppingByLimit = false;
+
+  /** @type {number} Timestamp of last lesson counted via onVideoEnded (dedup window) */
+  let lastEndedCountAt = 0;
+
+  /** @type {number|null} Last observed React completedLessons for currentCourseId */
+  let lastReactCompletedLessons = null;
+
+  /** @type {boolean} Whether the bfw:reset-study-limit listener is registered */
+  let resetLimitListenerBound = false;
+
+  function getConfiguredLimitTarget(mode) {
+    return mode === 'lessons'
+      ? normalizeLimitValue('lessons', getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS))
+      : normalizeLimitValue('minutes', getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES));
+  }
+
+  function pushStudyLimitUI() {
+    const mode = getSetting('studyLimitMode', 'none');
+    const lessonsTarget = getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS);
+    const minutesTarget = getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES);
+    const autoCourseEnabled = getSetting('autoCourse', false);
+    const snapshot = buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCourseEnabled, lastLimitReachedSummary);
+    updateStudyLimitUI(snapshot);
+  }
+
+  function stopLimitTimer() {
+    if (limitTimer) {
+      clearInterval(limitTimer);
+      limitTimer = 0;
+    }
+  }
+
+  function startLimitTimerIfNeeded() {
+    stopLimitTimer();
+    const mode = getSetting('studyLimitMode', 'none');
+    if (!running || !getSetting('autoCourse', false) || mode !== 'minutes') return;
+
+    limitTimer = setInterval(() => {
+      if (!running || !getSetting('autoCourse', false)) {
+        stopLimitTimer();
+        return;
+      }
+      const { reached } = tickLimitTime();
+      if (reached) {
+        const targetMin = getConfiguredLimitTarget('minutes');
+        handleLimitReached(`已达时长目标（${targetMin} 分钟）`);
+      } else {
+        pushStudyLimitUI();
+      }
+    }, 1000);
+  }
+
+  /**
+   * Pause video and turn off autoCourse + faceAutoClick when the study limit is met.
+   * @param {string} reasonText
+   */
+  function handleLimitReached(reasonText) {
+    if (stoppingByLimit) return;
+    stoppingByLimit = true;
+
+    stopLimitTimer();
+    clearTimeout(playRetryTimer);
+    playRetryTimer = 0;
+    clearTimeout(stuckTimer);
+    stuckTimer = 0;
+    resumeAttempts = 0;
+
+    // Pause active video immediately
+    if (videoEl && !videoEl.paused) {
+      try {
+        videoEl.pause();
+      } catch (e) {
+        warn('Course: failed to pause video on limit reached:', e);
+      }
+    }
+
+    resetLimitState();
+    lastLimitReachedSummary = reasonText;
+
+    try {
+      setSetting('autoCourse', false);
+      setSetting('faceAutoClick', false);
+    } finally {
+      stoppingByLimit = false;
+    }
+
+    info(`Course: study limit reached — ${reasonText}`);
+    appendLog(`🎯 ${reasonText}，已暂停视频并关闭自动刷课与人脸验证`);
+    setStatus(false, `已达目标 — ${reasonText}`);
+    pushStudyLimitUI();
+  }
+
+  /**
+   * Initialize or resume the study limit run when autoCourse is active.
+   */
+  function activateStudyLimitRun() {
+    const mode = getSetting('studyLimitMode', 'none');
+    lastLimitReachedSummary = null;
+
+    if (mode === 'none') {
+      stopLimitTimer();
+      resetLimitState();
+      pushStudyLimitUI();
+      return;
+    }
+
+    const targetVal = getConfiguredLimitTarget(mode);
+    const { resumed, reached } = initOrResumeLimit(mode, targetVal);
+
+    if (reached) {
+      const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+      handleLimitReached(label);
+      return;
+    }
+
+    if (mode === 'lessons') {
+      appendLog(resumed
+        ? `刷课限额已续计：目标 ${targetVal} 节课`
+        : `刷课限额已启动：目标 ${targetVal} 节课`);
+    } else {
+      appendLog(resumed
+        ? `刷课限额已续计：目标 ${targetVal} 分钟`
+        : `刷课限额已启动：目标 ${targetVal} 分钟`);
+    }
+
+    startLimitTimerIfNeeded();
+    pushStudyLimitUI();
+  }
 
   // ---------------------------------------------------------------------------
   // React Fiber helpers — read course data from component state
@@ -14888,7 +16017,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         appendLog(`视频暂停超过 ${COURSE_CONFIG.STUCK_THRESHOLD_S} 秒，自动恢复播放 (${resumeAttempts}/${COURSE_CONFIG.MAX_RESUME_ATTEMPTS})`);
 
         try {
-          videoEl.play();
+          Promise.resolve(videoEl.play()).catch((e) => {
+            warn('Course: auto-resume play() rejected:', e);
+          });
         } catch (e) {
           warn('Course: auto-resume play() failed:', e);
         }
@@ -14919,6 +16050,27 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       debug(`Course: transition detected "${currentCourseId}" → "${courseProgress.courseId}" — resetting no-repeat state`);
       resetNoRepeatState();
       currentCourseId = courseProgress.courseId;
+      lastReactCompletedLessons = courseProgress.totalLessons > 0 ? courseProgress.completedLessons : null;
+    }
+
+    // Fallback lesson counter for study limit when platform advances without firing video `ended`
+    if (courseProgress.totalLessons > 0) {
+      if (lastReactCompletedLessons !== null
+          && courseProgress.completedLessons > lastReactCompletedLessons
+          && getSetting('autoCourse', false)
+          && getSetting('studyLimitMode', 'none') === 'lessons'
+          && Date.now() - lastEndedCountAt > 5000) {
+        const delta = courseProgress.completedLessons - lastReactCompletedLessons;
+        const { reached } = recordCompletedLessons(delta);
+        if (reached) {
+          const targetLessons = getConfiguredLimitTarget('lessons');
+          lastReactCompletedLessons = courseProgress.completedLessons;
+          handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+          return;
+        }
+        pushStudyLimitUI();
+      }
+      lastReactCompletedLessons = courseProgress.completedLessons;
     }
 
     updateCourseProgress({
@@ -14938,8 +16090,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // Video event handlers
   // ---------------------------------------------------------------------------
 
+  /** Throttle timestamp for high-frequency video timeupdate events (~4-5/sec). */
+  let lastTimeUpdateAt = 0;
+
   function onTimeUpdate() {
     if (!videoEl) return;
+    const now = Date.now();
+    if (now - lastTimeUpdateAt < 1000) return;
+    lastTimeUpdateAt = now;
     pushProgress();
   }
 
@@ -14969,6 +16127,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     // Re-invalidate cache — platform may navigate to next lesson
     invalidateCourseCache();
+
+    // Count completed lesson towards study limit if active
+    if (running && getSetting('autoCourse', false) && getSetting('studyLimitMode', 'none') === 'lessons') {
+      const now = Date.now();
+      if (now - lastEndedCountAt > 3000) {
+        lastEndedCountAt = now;
+        const { reached, state } = recordCompletedLessons(1);
+        if (reached) {
+          const targetLessons = getConfiguredLimitTarget('lessons');
+          handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+        } else if (state) {
+          appendLog(`刷课限额进度：已完成 ${state.completedLessons}/${state.target} 节`);
+          pushStudyLimitUI();
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -14988,12 +16162,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       return;
     }
 
+    let dirDebounceTimer = 0;
     dirObserver = new MutationObserver(() => {
-      invalidateCourseCache();
-      pushProgress();
+      clearTimeout(dirDebounceTimer);
+      dirDebounceTimer = setTimeout(() => {
+        if (!running) return;
+        invalidateCourseCache();
+        pushProgress();
+      }, 200);
     });
 
-    dirObserver.observe(listContainer, { childList: true, subtree: true, attributes: true });
+    dirObserver.observe(listContainer, { childList: true, subtree: true });
     dirObservedEl = listContainer;
     debug('Course: directory observer started');
   }
@@ -15129,6 +16308,25 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (getSetting('autoCourse', false)) {
       startPlayRetry();
       setStatus(true, '运行中 — 自动刷课已启用');
+      activateStudyLimitRun();
+    } else {
+      pushStudyLimitUI();
+    }
+
+    if (!resetLimitListenerBound) {
+      resetLimitListenerBound = true;
+      document.addEventListener('bfw:reset-study-limit', () => {
+        if (!getSetting('autoCourse', false)) {
+          resetLimitState();
+          lastLimitReachedSummary = null;
+          pushStudyLimitUI();
+          return;
+        }
+        resetLimitState();
+        lastLimitReachedSummary = null;
+        activateStudyLimitRun();
+        appendLog('已重置本次刷课限额计数');
+      });
     }
 
     // Initial progress push
@@ -15141,26 +16339,56 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   onChange('autoCourse', (enabled) => {
     if (enabled) {
+      lastLimitReachedSummary = null;
       if (!running) {
         startCourseMonitor();
       } else {
         startPlayRetry();
         setStatus(true, '运行中 — 自动刷课已启用');
         appendLog('自动刷课已启用');
+        activateStudyLimitRun();
       }
     } else {
-      if (running) {
-        clearTimeout(playRetryTimer);
-        playRetryTimer = 0;
-        clearTimeout(stuckTimer);
-        stuckTimer = 0;
-        resumeAttempts = 0;
+      stopLimitTimer();
+      if (!stoppingByLimit) {
+        // Manual turn-off resets current run progress so next enable starts fresh
+        resetLimitState();
+        lastLimitReachedSummary = null;
+        if (running) {
+          clearTimeout(playRetryTimer);
+          playRetryTimer = 0;
+          clearTimeout(stuckTimer);
+          stuckTimer = 0;
+          resumeAttempts = 0;
 
-        setStatus(true, '运行中 — 课程监控 (自动刷课已关闭)');
-        appendLog('自动刷课已关闭 — 仅监控进度');
+          setStatus(true, '运行中 — 课程监控 (自动刷课已关闭)');
+          appendLog('自动刷课已关闭 — 仅监控进度');
+        }
+        pushStudyLimitUI();
       }
     }
   });
+
+  function onStudyLimitSettingChange() {
+    lastLimitReachedSummary = null;
+    const mode = getSetting('studyLimitMode', 'none');
+    const autoCourseEnabled = getSetting('autoCourse', false);
+    const targetVal = getConfiguredLimitTarget(mode);
+    const { reached } = updateLimitConfig(mode, targetVal, autoCourseEnabled);
+
+    if (reached && autoCourseEnabled) {
+      const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+      handleLimitReached(label);
+      return;
+    }
+
+    startLimitTimerIfNeeded();
+    pushStudyLimitUI();
+  }
+
+  onChange('studyLimitMode', onStudyLimitSettingChange);
+  onChange('studyLimitLessons', onStudyLimitSettingChange);
+  onChange('studyLimitMinutes', onStudyLimitSettingChange);
 
   /**
    * @file Main entry point for baifenwang-auto-study userscript.
@@ -15287,6 +16515,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       } catch (e) {
         // Swallow errors in beforeunload to avoid blocking navigation
         error('Failed to flush session on page unload:', e);
+      }
+      try {
+        flushLimitStateSync();
+      } catch (e) {
+        error('Failed to flush study limit state on page unload:', e);
       }
     });
   }

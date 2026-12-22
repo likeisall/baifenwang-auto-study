@@ -472,7 +472,9 @@ export async function openCropEditor(entryId, entry, onSaved) {
     }
   });
 
-  // Cancel
+  // Header × close button & Cancel button
+  const closeBtn = modal.querySelector('.bfw-ce-close');
+  if (closeBtn) closeBtn.addEventListener('click', () => closeCropEditor());
   const cancelBtn = modal.querySelector('.bfw-ce-btn-cancel');
   cancelBtn.addEventListener('click', () => closeCropEditor());
 

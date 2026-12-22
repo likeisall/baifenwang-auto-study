@@ -20,7 +20,7 @@
  */
 
 import JSZip from 'jszip';
-import { SCRIPT_VERSION, PROGRESS_TRACKER_KEY, IMAGE_POOL_CONFIG, IMPORT_EXPORT_CONFIG } from '../config.js';
+import { SCRIPT_VERSION, PROGRESS_TRACKER_KEY, IMAGE_POOL_CONFIG, IMPORT_EXPORT_CONFIG, STUDY_LIMIT_CONFIG } from '../config.js';
 import { getSetting, setSetting } from '../settings.js';
 import { getProgressData, clearAllProgress, reloadProgress } from '../utils/progress-tracker.js';
 import {
@@ -146,11 +146,14 @@ export async function buildBackupBlob(sections, onProgress) {
       videoReplace: getSetting('videoReplace', true),
       autoCompare: getSetting('autoCompare', true),
       autoCourse: getSetting('autoCourse', false),
+      studyLimitMode: getSetting('studyLimitMode', 'none'),
+      studyLimitLessons: getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS),
+      studyLimitMinutes: getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES),
       disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
       dynamicWeight: getSetting('dynamicWeight', true),
     };
     zip.file('settings.json', JSON.stringify(settings));
-    manifestSections.settings = { count: 6 };
+    manifestSections.settings = { count: Object.keys(settings).length };
     onProgress?.('settings', 100, '设置已导出');
   }
 
@@ -282,8 +285,17 @@ function validateManifest(manifest) {
  * @param {File} file - The .zip backup file
  * @returns {Promise<{ manifest: Object, zip: JSZip, errors: string[], valid: boolean }>}
  */
+const MAX_BACKUP_FILE_BYTES = 50 * 1024 * 1024; // 50 MB guard against oversized/crafted ZIPs
+const MAX_BACKUP_ZIP_ENTRIES = 500;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export async function parseBackupFile(file) {
   const errors = [];
+
+  if (file && typeof file.size === 'number' && file.size > MAX_BACKUP_FILE_BYTES) {
+    errors.push(`备份文件过大 (${(file.size / 1024 / 1024).toFixed(1)} MB)，超过 50 MB 限制`);
+    return { manifest: null, zip: null, errors, valid: false };
+  }
 
   // Basic file type check
   if (!file.name.endsWith('.zip') && file.type !== 'application/zip' && file.type !== 'application/x-zip-compressed') {
@@ -297,6 +309,11 @@ export async function parseBackupFile(file) {
     zip = await JSZip.loadAsync(file);
   } catch (e) {
     errors.push('无法解析备份文件 — 文件可能已损坏或不是有效的 ZIP 格式');
+    return { manifest: null, zip: null, errors, valid: false };
+  }
+
+  if (Object.keys(zip.files).length > MAX_BACKUP_ZIP_ENTRIES) {
+    errors.push(`备份文件条目数异常 (${Object.keys(zip.files).length})，已拒绝解析`);
     return { manifest: null, zip: null, errors, valid: false };
   }
 
@@ -399,34 +416,37 @@ function mergeProgress(existing, incoming) {
     }
   }
 
-  // Merge courses: max completedCount, max lastStudy
-  const mergedCourses = { ...(existing.courses || {}) };
+  // Merge courses: max completedCount, max lastStudy (guard against __proto__ pollution)
+  const mergedCourses = Object.assign(Object.create(null), existing.courses || {});
   for (const [courseId, incomingCourse] of Object.entries(incoming.courses || {})) {
-    if (mergedCourses[courseId]) {
+    if (FORBIDDEN_KEYS.has(courseId) || !incomingCourse || typeof incomingCourse !== 'object') continue;
+    const ic = /** @type {Object} */ (incomingCourse);
+    if (Object.prototype.hasOwnProperty.call(mergedCourses, courseId)) {
       const ec = mergedCourses[courseId];
-      const ic = /** @type {Object} */ (incomingCourse);
       // Build a new object instead of mutating the existing reference
       const ecSessions = new Set([...(ec.sessions || [])]);
       for (const sid of (ic.sessions || [])) ecSessions.add(sid);
+      const validFirst = [ec.firstStudy, ic.firstStudy].filter((v) => typeof v === 'number' && v > 0);
       mergedCourses[courseId] = {
         name: ec.name || ic.name,
         totalLessons: Math.max(ec.totalLessons || 0, ic.totalLessons || 0),
         completedCount: Math.max(ec.completedCount || 0, ic.completedCount || 0),
         lastStudy: Math.max(ec.lastStudy || 0, ic.lastStudy || 0),
-        firstStudy: ec.firstStudy || ic.firstStudy || Date.now(),
+        firstStudy: validFirst.length > 0 ? Math.min(...validFirst) : Date.now(),
         sessions: [...ecSessions],
       };
     } else {
       mergedCourses[courseId] = { ...ic };
     }
   }
+  const safeCourses = { ...mergedCourses };
 
-  debug(`Progress merge: ${addedSessions} new sessions added, ${Object.keys(mergedCourses).length} total courses`);
+  debug(`Progress merge: ${addedSessions} new sessions added, ${Object.keys(safeCourses).length} total courses`);
 
   return {
     version: existing.version || incoming.version || 1,
     sessions: mergedSessions,
-    courses: mergedCourses,
+    courses: safeCourses,
     lastSync: Date.now(),
   };
 }
@@ -451,12 +471,26 @@ export async function executeImport(zip, sections, strategies, onProgress) {
       const raw = await zip.file('settings.json').async('text');
       const data = JSON.parse(raw);
       let count = 0;
-      const keys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
-      for (const key of keys) {
-        if (key in data) {
+      const boolKeys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
+      for (const key of boolKeys) {
+        if (key in data && typeof data[key] === 'boolean') {
           setSetting(key, data[key]);
           count++;
         }
+      }
+      if (typeof data.studyLimitMode === 'string' && ['none', 'lessons', 'minutes'].includes(data.studyLimitMode)) {
+        setSetting('studyLimitMode', data.studyLimitMode);
+        count++;
+      }
+      if (typeof data.studyLimitLessons === 'number' && Number.isFinite(data.studyLimitLessons)) {
+        const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_LESSONS, Math.max(STUDY_LIMIT_CONFIG.MIN_LESSONS, Math.round(data.studyLimitLessons)));
+        setSetting('studyLimitLessons', clamped);
+        count++;
+      }
+      if (typeof data.studyLimitMinutes === 'number' && Number.isFinite(data.studyLimitMinutes)) {
+        const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
+        setSetting('studyLimitMinutes', clamped);
+        count++;
       }
       results.settings = { imported: count };
       onProgress?.('settings', 100, `已导入 ${count} 项设置`);
@@ -474,7 +508,7 @@ export async function executeImport(zip, sections, strategies, onProgress) {
       const incoming = JSON.parse(raw);
 
       if (strategies.progress === 'replace') {
-        await clearAllProgress();
+        // Write directly over PROGRESS_TRACKER_KEY so a storage failure never wipes existing progress
         await getStorageAdapter().set(PROGRESS_TRACKER_KEY, JSON.stringify(incoming));
         results.progress = {
           sessions: (incoming.sessions || []).length,
@@ -525,41 +559,47 @@ export async function executeImport(zip, sections, strategies, onProgress) {
 
         /** Successfully imported entries (in order, excluding skipped). */
         const importedEntries = [];
-        for (let i = 0; i < incomingCount; i++) {
+        for (let i = 0; i < incomingCount && importedEntries.length < IMAGE_POOL_CONFIG.MAX_IMAGES; i++) {
           const entry = incomingEntries[i];
+          if (!entry || !Number.isInteger(entry.id) || entry.id < 0) {
+            warn(`Invalid entry id at index ${i}, skipping`);
+            continue;
+          }
 
-          // Read cropped JPEG from ZIP as base64, then build a valid data URI.
-          // Using async('blob') loses the MIME type (JSZip produces
-          // application/octet-stream), which causes the data:image/ prefix
-          // check to fail.  async('base64') avoids this entirely.
           const croppedFile = zip.file(`images/${entry.id}_cropped.jpg`);
           if (!croppedFile) {
             warn(`Missing cropped image for entry ${entry.id}, skipping`);
             continue;
           }
 
-          const croppedBase64 = await croppedFile.async('base64');
-          const croppedDataUrl = 'data:image/jpeg;base64,' + croppedBase64;
+          try {
+            const croppedBase64 = await croppedFile.async('base64');
+            const croppedDataUrl = 'data:image/jpeg;base64,' + croppedBase64;
 
-          // Store cropped image
-          const imgKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + entry.id;
-          await adapter.set(imgKey, croppedDataUrl);
+            // Store cropped image
+            const imgKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + entry.id;
+            await adapter.set(imgKey, croppedDataUrl);
 
-          // Original image (optional)
-          const origFile = zip.file(`images/${entry.id}_original.jpg`);
-          if (origFile) {
-            try {
-              const origBase64 = await origFile.async('base64');
-              const origDataUrl = 'data:image/jpeg;base64,' + origBase64;
-              const origKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + 'orig_' + entry.id;
-              await adapter.set(origKey, origDataUrl);
-            } catch (_) {
-              // Original is best-effort
-              debug(`No original image for entry ${entry.id}, skipping`);
+            // Original image (optional)
+            let hasOrig = false;
+            const origFile = zip.file(`images/${entry.id}_original.jpg`);
+            if (origFile) {
+              try {
+                const origBase64 = await origFile.async('base64');
+                const origDataUrl = 'data:image/jpeg;base64,' + origBase64;
+                const origKey = IMAGE_POOL_CONFIG.STORAGE_KEY_PREFIX + 'orig_' + entry.id;
+                await adapter.set(origKey, origDataUrl);
+                hasOrig = true;
+              } catch (_) {
+                debug(`No original image for entry ${entry.id}, skipping`);
+              }
             }
+
+            importedEntries.push(hasOrig ? entry : { ...entry, cropParams: null });
+          } catch (imgErr) {
+            warn(`Failed to import image ${entry.id} (possible quota limit), skipping:`, imgErr);
           }
 
-          importedEntries.push(entry);
           onProgress?.('imagePool',
             Math.round((i + 1) / incomingCount * 100),
             `正在导入图片 (${i + 1}/${incomingCount})...`,
@@ -579,8 +619,8 @@ export async function executeImport(zip, sections, strategies, onProgress) {
         // Persist stats (filter to imported entries)
         const importedIds = new Set(importedEntries.map(e => e.id));
         const filteredStats = {};
-        for (const [idStr, stat] of Object.entries(incomingStats)) {
-          if (importedIds.has(Number(idStr))) {
+        for (const [idStr, stat] of Object.entries(incomingStats || {})) {
+          if (!FORBIDDEN_KEYS.has(idStr) && importedIds.has(Number(idStr))) {
             filteredStats[idStr] = stat;
           }
         }
@@ -595,8 +635,6 @@ export async function executeImport(zip, sections, strategies, onProgress) {
         };
       } else {
         // merge strategy
-        const existingEntries = listEntries();
-        const existingIds = new Set(existingEntries.map(e => e.id));
         const adapter = getStorageAdapter();
 
         // Load existing meta to get nextId
@@ -604,21 +642,31 @@ export async function executeImport(zip, sections, strategies, onProgress) {
         const existingMeta = rawMeta ? JSON.parse(rawMeta) : { nextId: 0, entries: [] };
         let nextId = existingMeta.nextId || 0;
 
-        const mergedEntries = [...existingMeta.entries || []];
+        const mergedEntries = [...(existingMeta.entries || [])];
         const mergedStats = { ...getAllStats() };
 
         let added = 0;
         let skipped = 0;
 
         for (let i = 0; i < incomingCount; i++) {
+          if (mergedEntries.length >= IMAGE_POOL_CONFIG.MAX_IMAGES) {
+            skipped += incomingCount - i;
+            break;
+          }
+
           const entry = incomingEntries[i];
-          const newId = nextId++;
+          if (!entry || !Number.isInteger(entry.id) || entry.id < 0) {
+            skipped++;
+            continue;
+          }
 
           const croppedFile = zip.file(`images/${entry.id}_cropped.jpg`);
           if (!croppedFile) {
             skipped++;
             continue;
           }
+
+          const newId = nextId++;
 
           try {
             const croppedBase64 = await croppedFile.async('base64');
@@ -658,9 +706,10 @@ export async function executeImport(zip, sections, strategies, onProgress) {
               origHeight: entry.origHeight || 0,
             });
 
-            // Merge stats
-            if (incomingStats[String(entry.id)]) {
-              mergedStats[String(newId)] = incomingStats[String(entry.id)];
+            // Merge stats (guard against prototype lookup)
+            const idKey = String(entry.id);
+            if (incomingStats && Object.prototype.hasOwnProperty.call(incomingStats, idKey)) {
+              mergedStats[String(newId)] = incomingStats[idKey];
             }
 
             added++;

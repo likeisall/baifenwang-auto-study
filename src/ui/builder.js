@@ -48,6 +48,43 @@ export function updateCourseProgress(data) {
   refreshCourseProgress();
 }
 
+/**
+ * Update the study-limit progress/status block inside the panel.
+ * @param {{
+ *   mode: 'none'|'lessons'|'minutes',
+ *   active: boolean,
+ *   reached: boolean,
+ *   pct: number,
+ *   label: string,
+ *   detail: string,
+ *   canReset: boolean,
+ * }} snapshot
+ */
+export function updateStudyLimitUI(snapshot) {
+  if (!panelEl || !snapshot) return;
+  const box = panelEl.querySelector('#bfw-limit-progress');
+  if (!box) return;
+
+  const visible = snapshot.mode !== 'none' || snapshot.reached;
+  box.style.display = visible ? '' : 'none';
+  if (!visible) return;
+
+  box.classList.toggle('is-active', Boolean(snapshot.active));
+  box.classList.toggle('is-reached', Boolean(snapshot.reached));
+
+  const labelEl = panelEl.querySelector('#bfw-limit-label');
+  if (labelEl) setTextIfChanged(labelEl, snapshot.label || '');
+
+  const detailEl = panelEl.querySelector('#bfw-limit-detail');
+  if (detailEl) setTextIfChanged(detailEl, snapshot.detail || '');
+
+  const barFill = panelEl.querySelector('#bfw-limit-bar-fill');
+  if (barFill) setStyleIfChanged(barFill, 'width', `${Math.min(100, Math.max(0, snapshot.pct || 0))}%`);
+
+  const resetBtn = panelEl.querySelector('#bfw-limit-reset');
+  if (resetBtn) resetBtn.style.display = snapshot.canReset ? '' : 'none';
+}
+
 /** Cached last-written DOM values — avoids redundant DOM mutations. */
 const _lastDom = {};
 
@@ -217,12 +254,24 @@ export function refreshPoolUI(panel) {
   // Empty placeholder
   if (emptyEl) emptyEl.style.display = count === 0 ? 'block' : 'none';
 
-  // Thumbnails — incremental update: only rebuild if count changed
-  const currentThumbs = thumbsEl.querySelectorAll('.bfw-pool-thumb');
-  if (currentThumbs.length !== count) {
+  // Thumbnails — rebuild whenever entry IDs or count changed, and recreate
+  // the empty placeholder if it was previously detached by innerHTML = ''.
+  const currentThumbs = Array.from(thumbsEl.querySelectorAll('.bfw-pool-thumb'));
+  const currentIds = currentThumbs.map((el) => Number(el.dataset.id));
+  const nextIds = entries.map((e) => e.id);
+  const needsRebuild = currentIds.length !== nextIds.length
+    || currentIds.some((id, i) => id !== nextIds[i])
+    || (count === 0 && !emptyEl);
+
+  if (needsRebuild) {
     thumbsEl.innerHTML = '';
     if (count === 0) {
-      thumbsEl.appendChild(emptyEl || document.createElement('div'));
+      const placeholder = emptyEl || document.createElement('div');
+      placeholder.className = 'bfw-pool-empty';
+      placeholder.id = 'bfw-pool-empty';
+      placeholder.textContent = '暂无图片 — 点击上方上传';
+      placeholder.style.display = 'block';
+      thumbsEl.appendChild(placeholder);
     } else {
       for (const entry of entries) {
         const thumb = createThumbElement(entry);
@@ -315,9 +364,12 @@ function createStatsPopup(entry) {
  * @returns {string}
  */
 function escapeHtml(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 /**
@@ -507,16 +559,22 @@ let _updateResult = null;
 // Footer left — compat version display
 // ---------------------------------------------------------------------------
 
+function isSafeHttpUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+}
+
 function buildFooterLeftHtml(compatInfo) {
   const iconSvg = icons[compatInfo.iconKey] || icons.versionMissing;
+  const safeColor = /^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]+$/.test(compatInfo.color || '') ? compatInfo.color : '#a6adc8';
+  const safeMsg = escapeHtml(compatInfo.message || '');
 
   if (compatInfo.pageVersion) {
-    return `<span class="bfw-footer-compat" style="color: ${compatInfo.color}" title="${compatInfo.message}">${iconSvg}</span>
+    return `<span class="bfw-footer-compat" style="color: ${safeColor}" title="${safeMsg}">${iconSvg}</span>
        <span class="bfw-footer-version">v${SCRIPT_VERSION}</span>
        <span class="bfw-footer-sep">|</span>
-       <span class="bfw-footer-page">页面 v${compatInfo.pageVersion}</span>`;
+       <span class="bfw-footer-page">页面 v${escapeHtml(compatInfo.pageVersion)}</span>`;
   }
-  return `<span class="bfw-footer-compat" style="color: ${compatInfo.color}" title="${compatInfo.message}">${iconSvg}</span>
+  return `<span class="bfw-footer-compat" style="color: ${safeColor}" title="${safeMsg}">${iconSvg}</span>
        <span class="bfw-footer-version">v${SCRIPT_VERSION}</span>`;
 }
 
@@ -588,11 +646,12 @@ function createUpdateCard(result, onRecheck, onIgnore) {
 
   // ---- Version badge — clickable when releaseUrl exists ----
   const versionBadge = card.querySelector('.version-badge');
-  if (result.releaseUrl) {
+  if (isSafeHttpUrl(result.releaseUrl)) {
     const link = document.createElement('a');
     link.className = 'bfw-version-badge-link';
     link.href = result.releaseUrl;
     link.target = '_blank';
+    link.rel = 'noopener noreferrer';
     link.title = '查看发布说明';
     link.innerHTML = `${icons.tag} <span class="bfw-latest-ver"></span>`;
     link.querySelector('.bfw-latest-ver').textContent = `v${result.latestVersion}`;
@@ -600,7 +659,8 @@ function createUpdateCard(result, onRecheck, onIgnore) {
   } else {
     const span = document.createElement('span');
     span.className = 'bfw-version-badge-link';
-    span.innerHTML = `${icons.tag} <span class="bfw-latest-ver">v${result.latestVersion}</span>`;
+    span.innerHTML = `${icons.tag} <span class="bfw-latest-ver"></span>`;
+    span.querySelector('.bfw-latest-ver').textContent = `v${result.latestVersion}`;
     versionBadge.appendChild(span);
   }
 
@@ -639,38 +699,45 @@ function createUpdateCard(result, onRecheck, onIgnore) {
     });
   }
 
-  // ---- Button bindings ----
+  // ---- Button bindings & unified cleanup ----
+  let onOutside = null;
+  let closed = false;
+  const closeCard = () => {
+    if (closed) return;
+    closed = true;
+    if (onOutside) {
+      document.removeEventListener('click', onOutside);
+      onOutside = null;
+    }
+    card.remove();
+  };
 
   // Close button
-  card.querySelector('.bfw-update-card-close').addEventListener('click', () => {
-    card.remove();
-  });
+  card.querySelector('.bfw-update-card-close').addEventListener('click', closeCard);
 
   // Install button
   card.querySelector('.bfw-update-install-btn').addEventListener('click', () => {
-    if (result.downloadUrl) window.open(result.downloadUrl, '_blank');
-    card.remove();
+    if (isSafeHttpUrl(result.downloadUrl)) window.open(result.downloadUrl, '_blank', 'noopener,noreferrer');
+    closeCard();
   });
 
   // Ignore button
   card.querySelector('.bfw-update-ignore-btn').addEventListener('click', () => {
     onIgnore();
-    card.remove();
+    closeCard();
   });
 
   // Recheck button
   card.querySelector('.bfw-update-recheck-btn').addEventListener('click', () => {
     onRecheck();
-    card.remove();
+    closeCard();
   });
 
   // Click outside to close
   setTimeout(() => {
-    const onOutside = (e) => {
-      if (!card.contains(e.target)) {
-        card.remove();
-        document.removeEventListener('click', onOutside);
-      }
+    if (closed || !card.isConnected) return;
+    onOutside = (e) => {
+      if (!card.contains(e.target)) closeCard();
     };
     document.addEventListener('click', onOutside);
   }, 0);
@@ -925,6 +992,35 @@ function createPanelDOM() {
               <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-auto-course" />
               <span class="bfw-toggle-slider"></span>
             </label>
+          </div>
+
+          <div class="bfw-limit-box" id="bfw-limit-box">
+            <div class="bfw-limit-header">
+              <span class="bfw-limit-title">${icons.clock} 单次刷课限额</span>
+              <div class="bfw-limit-seg" role="group" aria-label="刷课限额模式">
+                <button type="button" class="bfw-limit-seg-btn active" data-limit-mode="none">不限</button>
+                <button type="button" class="bfw-limit-seg-btn" data-limit-mode="lessons">按节数</button>
+                <button type="button" class="bfw-limit-seg-btn" data-limit-mode="minutes">按时长</button>
+              </div>
+            </div>
+            <div class="bfw-limit-config" id="bfw-limit-config" style="display: none;">
+              <div class="bfw-limit-input-row">
+                <span class="bfw-limit-input-prefix">本次目标</span>
+                <input type="number" class="bfw-limit-input" id="bfw-limit-value" min="1" max="999" step="1" value="3" />
+                <span class="bfw-limit-unit" id="bfw-limit-unit">节</span>
+              </div>
+              <div class="bfw-limit-presets" id="bfw-limit-presets"></div>
+            </div>
+            <div class="bfw-limit-progress" id="bfw-limit-progress" style="display: none;">
+              <div class="bfw-limit-progress-head">
+                <span class="bfw-limit-label" id="bfw-limit-label"></span>
+                <button type="button" class="bfw-limit-reset" id="bfw-limit-reset" title="重置本次计数" style="display: none;">${icons.refresh} 重置</button>
+              </div>
+              <div class="bfw-limit-bar-track">
+                <div class="bfw-limit-bar-fill" id="bfw-limit-bar-fill" style="width: 0%"></div>
+              </div>
+              <div class="bfw-limit-detail" id="bfw-limit-detail"></div>
+            </div>
           </div>
 
           <div class="bfw-setting-row" data-setting="disableVisibilityCheck">
@@ -1253,7 +1349,7 @@ export function showExportModal() {
     btnPrimary.disabled = !(s || p || im);
 
     const est = estimateExportSize({ settings: s, progress: p, imagePool: im });
-    if (s) sizeProgress.textContent = formatSize(est.progress);
+    if (p) sizeProgress.textContent = formatSize(est.progress);
     else sizeProgress.textContent = '--';
     if (im) sizeImages.textContent = formatSize(est.imagePool);
     else sizeImages.textContent = '--';

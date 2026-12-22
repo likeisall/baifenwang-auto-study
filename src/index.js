@@ -7,6 +7,7 @@ import { SCRIPT_NAME, SCRIPT_VERSION } from './config.js';
 import { debug, info, warn, error } from './utils/logger.js';
 import { loadSettings } from './settings.js';        // persistent settings loader
 import { loadProgressTracker, flushSessionSync } from './utils/progress-tracker.js';  // progress history loader
+import { flushLimitStateSync } from './utils/study-limit.js';
 import { installVideoInterceptor } from './core/video-interceptor.js';
 import { initVideoOverlay } from './ui/video-overlay.js';
 import { installVisibilityInterceptor, initVisibilityInterceptorSettings } from './core/visibility-interceptor.js';
@@ -135,6 +136,11 @@ function bootstrap() {
     } catch (e) {
       // Swallow errors in beforeunload to avoid blocking navigation
       error('Failed to flush session on page unload:', e);
+    }
+    try {
+      flushLimitStateSync();
+    } catch (e) {
+      error('Failed to flush study limit state on page unload:', e);
     }
   });
 }

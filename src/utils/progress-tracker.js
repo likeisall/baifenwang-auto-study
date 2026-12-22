@@ -274,7 +274,8 @@ export function startSession(courseId, courseName) {
   );
 
   if (unfinished) {
-    currentSession = { ...unfinished };
+    // Keep the live reference inside progressData.sessions so debounced saves persist updates
+    currentSession = unfinished;
     debug(`ProgressTracker: recovered unfinished session ${unfinished.id} after page reload`);
     return unfinished.id;
   }
@@ -608,8 +609,11 @@ export function getDailyTrendData(days = 7) {
  * @returns {{ sessionsCount: number, totalDuration: number, lessonsCompleted: number, coursesCount: number, totalLessons: number }}
  */
 export function getAllTimeStats() {
+  // Only count completed sessions with positive duration (excludes active sessions
+  // whose lessonsCompleted still holds cumulative React totals and sealed 0-sec stubs)
+  const completed = progressData.sessions.filter((s) => s.endTime && (s.duration || 0) > 0);
   const totalDuration = Math.round(
-    progressData.sessions.reduce((sum, s) => sum + (s.duration || 0), 0) / 60
+    completed.reduce((sum, s) => sum + (s.duration || 0), 0) / 60
   );
 
   const totalLessons = Object.values(progressData.courses).reduce(
@@ -618,9 +622,9 @@ export function getAllTimeStats() {
   );
 
   return {
-    sessionsCount: progressData.sessions.length,
+    sessionsCount: completed.length,
     totalDuration,
-    lessonsCompleted: progressData.sessions.reduce((sum, s) => sum + s.lessonsCompleted, 0),
+    lessonsCompleted: completed.reduce((sum, s) => sum + (s.lessonsCompleted || 0), 0),
     coursesCount: Object.keys(progressData.courses).length,
     totalLessons,
   };

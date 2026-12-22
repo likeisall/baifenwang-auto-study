@@ -6,7 +6,13 @@
  * This avoids the @require race condition with @grant none + document-start.
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import https from 'https';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LOCAL_JSZIP_PATH = path.resolve(__dirname, '../node_modules/jszip/dist/jszip.min.js');
 
 /** Module-level cache — survives across build phases and multi-config runs. */
 let _jszipSource = null;
@@ -58,9 +64,14 @@ export default function prependJszip() {
     name: 'prepend-jszip',
 
     async buildStart() {
-      if (_jszipSource) return; // Already fetched (watch mode re-build)
+      if (_jszipSource) return; // Already loaded (watch mode re-build)
+      if (fs.existsSync(LOCAL_JSZIP_PATH)) {
+        _jszipSource = fs.readFileSync(LOCAL_JSZIP_PATH, 'utf8');
+        console.log('[prepend-jszip] Loaded JSZip from local node_modules');
+        return;
+      }
       _jszipSource = await fetchJSZipSource();
-      console.log('[prepend-jszip] Fetched JSZip v3.10.1 from CDN');
+      console.log('[prepend-jszip] Fetched JSZip v3.10.1 from CDN (fallback)');
     },
 
     renderChunk(code) {

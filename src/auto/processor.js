@@ -111,10 +111,7 @@ let sequenceState = 'idle';
  * False for: idle, waiting_modal.
  */
 function isVerificationInFlight() {
-  return sequenceState === 'camera_opening'
-      || sequenceState === 'photo_taking'
-      || sequenceState === 'photo_taken'
-      || sequenceState === 'comparing';
+  return sequenceState === 'comparing' && compareAttempts < AUTO_CONFIG.RETRY_MAX_ATTEMPTS;
 }
 
 /**
@@ -258,6 +255,10 @@ function btnTextMatches(btn, patterns) {
 function clearSequence() {
   sequenceTimers.forEach(clearTimeout);
   sequenceTimers = [];
+  if (retryBackoffTimer) {
+    clearTimeout(retryBackoffTimer);
+    retryBackoffTimer = 0;
+  }
   transitionState('idle');
   compareRetries = 0;
   _lastCompareSubmittedAt = 0;
@@ -802,30 +803,14 @@ function checkAndStartSequence() {
   // 2. Compare-fail recovery
   if (sequenceState === 'comparing' && handleCompareFailRecovery(modal)) return true;
 
-  // 2b. Fresh-modal guard: when the state machine is stuck in any non-idle
-  //     state from a previous (possibly interrupted) sequence, but the DOM
-  //     shows a brand-new modal with camera or photo buttons, reset and
-  //     start over.  This recovers from two scenarios:
-  //
-  //       a) SPA navigation replaced the old modal while state was still
-  //          in-flight — the new modal appears with "开启摄像头";
-  //       b) handleCompareFailRecovery mis-fired on a slow-but-successful
-  //          compare (cooldown expired while server was still processing),
-  //          advancing state to camera_opening before the server closed
-  //          the modal — leaving state stuck when the next modal opens.
-  if (sequenceState !== 'idle' && sequenceState !== 'photo_taken') {
+  // 2b. Fresh-modal guard: only recover when a late state ('comparing' /
+  //     'photo_taking') sees a brand-new modal with "开启摄像头" again.
+  //     Never hijack 'waiting_modal', 'camera_opening', or active retry backoff.
+  if ((sequenceState === 'comparing' || sequenceState === 'photo_taking') && !retryBackoffTimer) {
     const freshCameraBtn = findButton(FACE_UI_SELECTORS.CAMERA_BTN, BTN_TEXT.CAMERA, modal);
-    const allPhotoBtns = modal.querySelectorAll(FACE_UI_SELECTORS.PHOTO_BTN);
-    let freshPhotoBtn = null;
-    for (const btn of allPhotoBtns) {
-      if (btnTextMatches(btn, BTN_TEXT.PHOTO) && !btnTextMatches(btn, BTN_TEXT.RETAKE)) { freshPhotoBtn = btn; break; }
-    }
-    if (freshCameraBtn || freshPhotoBtn) {
-      debug(`State is "${sequenceState}" but fresh modal detected (camera=${!!freshCameraBtn} photo=${!!freshPhotoBtn}) — resetting and restarting`);
+    if (freshCameraBtn) {
+      debug(`State is "${sequenceState}" but fresh modal with camera button detected — resetting and restarting`);
       clearSequence();
-      // Keep compareAttempts — it tracks failures within the same modal
-      // session.  Only the modal-close (success) or stopAutoProcessor
-      // should reset this counter.
       startModalSequence(modal);
       return true;
     }
@@ -885,7 +870,7 @@ function onRetry() {
   if (retryBtn) {
     clickElement(retryBtn, '重试按钮');
     transitionState('waiting_modal');
-    setTimeout(() => clickCameraButton(), jitterMs(AUTO_CONFIG.RETRY_CAMERA_DELAY_MS, 0.35));
+    sequenceTimers.push(setTimeout(() => clickCameraButton(), jitterMs(AUTO_CONFIG.RETRY_CAMERA_DELAY_MS, 0.35)));
     return;
   }
 
@@ -893,7 +878,7 @@ function onRetry() {
   if (cameraBtn) {
     clickElement(cameraBtn, '开启摄像头');
     transitionState('camera_opening');
-    setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35));
+    sequenceTimers.push(setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35)));
     return;
   }
 
@@ -903,7 +888,7 @@ function onRetry() {
     if (btnTextMatches(btn, BTN_TEXT.PHOTO) && !btnTextMatches(btn, BTN_TEXT.RETAKE)) {
       clickElement(btn, '拍照');
       transitionState('photo_taking');
-      setTimeout(() => clickCompareButton(), jitterMs(AUTO_CONFIG.PHOTO_DELAY_MS, 0.3));
+      sequenceTimers.push(setTimeout(() => clickCompareButton(), jitterMs(AUTO_CONFIG.PHOTO_DELAY_MS, 0.3)));
       return;
     }
   }
@@ -913,7 +898,7 @@ function onRetry() {
     if (btnTextMatches(btn, BTN_TEXT.RETAKE)) {
       clickElement(btn, '重新拍照');
       transitionState('camera_opening');
-      setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35));
+      sequenceTimers.push(setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35)));
       return;
     }
   }
@@ -921,6 +906,8 @@ function onRetry() {
   const compareBtn = findButton(FACE_UI_SELECTORS.COMPARE_BTN, BTN_TEXT.COMPARE, rootNode);
   if (compareBtn) {
     clickElement(compareBtn, '开始对比按钮');
+    transitionState('comparing');
+    _lastCompareSubmittedAt = Date.now();
     return;
   }
 

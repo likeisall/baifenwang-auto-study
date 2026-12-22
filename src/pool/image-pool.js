@@ -77,20 +77,26 @@ function compressOriginal(dataUrl) {
 
         if (w <= maxDim && h <= maxDim && dataUrl.length < 200 * 1024) {
           // Already small enough — return as-is
-          resolve(dataUrl);
+          resolve({ dataUrl, width: w, height: h });
           return;
         }
 
-        const scale = Math.min(maxDim / w, maxDim / h);
-        w = Math.round(w * scale);
-        h = Math.round(h * scale);
+        // Never upscale small images whose base64 size exceeds 200 KB
+        const scale = Math.min(1, maxDim / w, maxDim / h);
+        w = Math.max(1, Math.round(w * scale));
+        h = Math.max(1, Math.round(h * scale));
 
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL('image/jpeg', IMAGE_POOL_CONFIG.ORIG_JPEG_QUALITY));
+        const compressed = canvas.toDataURL('image/jpeg', IMAGE_POOL_CONFIG.ORIG_JPEG_QUALITY);
+        canvas.width = 0;
+        canvas.height = 0;
+        resolve({ dataUrl: compressed, width: w, height: h });
       } catch (e) {
         reject(e);
       }
@@ -218,33 +224,35 @@ export function mutateImageWithMeta(sourceDataUrl) {
         }
 
         // ---- Build transform ----
-        ctx.save();
-        ctx.translate(targetW / 2, targetH / 2);
-
         const flip = Math.random() < cfg.MUTATION_CHANCE_FLIP ? -1 : 1;
         const jitter = Math.random() < cfg.MUTATION_CHANCE_SCALE_JITTER;
-        const sx = flip * (jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1);
+        const scaleX = jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1;
+        const sx = flip * scaleX;
         const sy = jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1;
 
         const doRotate = Math.random() < cfg.MUTATION_CHANCE_ROTATE;
-        const angle = doRotate
-          ? lerp(cfg.MUTATION_ROTATE_RANGE, Math.random()) * Math.PI / 180
-          : 0;
+        const angleDeg = doRotate ? lerp(cfg.MUTATION_ROTATE_RANGE, Math.random()) : 0;
+        const angleRad = angleDeg * Math.PI / 180;
 
-        ctx.transform(sx, 0, 0, sy, 0, 0);
-        if (angle) ctx.rotate(angle);
+        ctx.save();
+        try {
+          ctx.translate(targetW / 2, targetH / 2);
+          ctx.transform(sx, 0, 0, sy, 0, 0);
+          if (angleRad) ctx.rotate(angleRad);
 
-        // Draw slightly larger when rotating so corners stay filled
-        const margin = doRotate ? 1.08 : 1.0;
-        ctx.drawImage(
-          img,
-          -targetW * margin / 2,
-          -targetH * margin / 2,
-          targetW * margin,
-          targetH * margin,
-        );
-        ctx.restore();
-        ctx.filter = 'none';
+          // Draw slightly larger when rotating so corners stay filled
+          const margin = doRotate ? 1.08 : 1.0;
+          ctx.drawImage(
+            img,
+            -targetW * margin / 2,
+            -targetH * margin / 2,
+            targetW * margin,
+            targetH * margin,
+          );
+        } finally {
+          ctx.restore();
+          ctx.filter = 'none';
+        }
 
         // ---- Export with quality jitter ----
         const q = lerp(cfg.MUTATION_QUALITY_RANGE, Math.random()).toFixed(3);
@@ -255,10 +263,10 @@ export function mutateImageWithMeta(sourceDataUrl) {
           mutations.push({ type: 'flip', label: '水平翻转', value: '是' });
         }
         if (doRotate) {
-          mutations.push({ type: 'rotate', label: '旋转', value: `${angle.toFixed(1)}°` });
+          mutations.push({ type: 'rotate', label: '旋转', value: `${angleDeg.toFixed(1)}°` });
         }
         if (jitter) {
-          mutations.push({ type: 'scale', label: '缩放', value: `×${sx.toFixed(2)} / ×${sy.toFixed(2)}` });
+          mutations.push({ type: 'scale', label: '缩放', value: `×${scaleX.toFixed(2)} / ×${sy.toFixed(2)}` });
         }
         mutations.push({ type: 'quality', label: 'JPEG质量', value: `${Math.round(Number(q) * 100)}%` });
 
@@ -303,9 +311,10 @@ function computeDHash(img) {
       _dHashCanvas.width = 9;
       _dHashCanvas.height = 8;
     }
-    const ctx = _dHashCanvas.getContext('2d');
+    const ctx = _dHashCanvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
+    ctx.clearRect(0, 0, 9, 8);
     ctx.drawImage(img, 0, 0, 9, 8);
     const { data } = ctx.getImageData(0, 0, 9, 8);
 
@@ -390,9 +399,26 @@ function processUploadedFile(file, existingHashes) {
         const { dataUrl: cropped, width, height, cropRect } = await smartCropToStandard(img);
 
         // 6. Compress original for quota-friendly storage
-        let origDataUrl;
+        let origDataUrl = null;
+        let storedOrigW = img.naturalWidth;
+        let storedOrigH = img.naturalHeight;
+        let scaledCropRect = cropRect;
         try {
-          origDataUrl = await compressOriginal(dataUrl);
+          const compressed = await compressOriginal(dataUrl);
+          origDataUrl = compressed.dataUrl;
+          storedOrigW = compressed.width;
+          storedOrigH = compressed.height;
+          if (cropRect && img.naturalWidth > 0 && img.naturalHeight > 0
+              && (storedOrigW !== img.naturalWidth || storedOrigH !== img.naturalHeight)) {
+            const rx = storedOrigW / img.naturalWidth;
+            const ry = storedOrigH / img.naturalHeight;
+            scaledCropRect = {
+              x: Math.round(cropRect.x * rx),
+              y: Math.round(cropRect.y * ry),
+              w: Math.max(1, Math.round(cropRect.w * rx)),
+              h: Math.max(1, Math.round(cropRect.h * ry)),
+            };
+          }
         } catch (e) {
           warn(`Failed to compress original for "${file.name}":`, e);
           origDataUrl = null;
@@ -405,7 +431,7 @@ function processUploadedFile(file, existingHashes) {
           const duplicate = existingHashes.some((h) => hammingDistance(h, hash) <= threshold);
           if (duplicate) {
             debug(`File "${file.name}" is a perceptual duplicate, skipping`);
-            return resolve(null);
+            return resolve({ duplicate: true });
           }
         }
 
@@ -414,13 +440,13 @@ function processUploadedFile(file, existingHashes) {
           name: file.name,
           dataUrl: cropped,
           origDataUrl: origDataUrl,
-          origWidth: img.naturalWidth,
-          origHeight: img.naturalHeight,
-          hash: hash ? hash.toString(16) : null,
+          origWidth: storedOrigW,
+          origHeight: storedOrigH,
+          hash: hash !== null ? hash.toString(16) : null,
           size: cropped.length,
           width,
           height,
-          cropParams: origDataUrl ? cropRect : null,
+          cropParams: origDataUrl ? scaledCropRect : null,
         });
       };
       img.src = dataUrl;
@@ -804,8 +830,7 @@ export async function pickImage() {
 
   // ── No-repeat exclusion ──────────────────────────────────────────────
   // Avoid reusing faces that already passed verification this session.
-  // Build a list of eligible entry indices; fall back to the full pool
-  // if every image is excluded (tiny pool edge case).
+  // Work with stable entry IDs so mid-loop eviction never invalidates indices.
   const excludeIds = new Set();
   if (IMAGE_POOL_CONFIG.NO_REPEAT_ENABLED) {
     if (_lastSuccessId != null) excludeIds.add(_lastSuccessId);
@@ -814,41 +839,38 @@ export async function pickImage() {
     }
   }
 
-  /** @type {number[]} — indices into _meta.entries that are eligible for selection */
-  let eligibleIndices = [];
-  for (let i = 0; i < _meta.entries.length; i++) {
-    if (!excludeIds.has(_meta.entries[i].id)) {
-      eligibleIndices.push(i);
-    }
-  }
+  let eligibleIds = _meta.entries
+    .filter((e) => !excludeIds.has(e.id))
+    .map((e) => e.id);
 
-  const usingFallback = eligibleIndices.length === 0;
+  const usingFallback = eligibleIds.length === 0;
   if (usingFallback) {
-    eligibleIndices = _meta.entries.map((_, i) => i);
+    eligibleIds = _meta.entries.map((e) => e.id);
   }
 
   const maxRetries = 3;
-  const tried = new Set();
-
-  // Compute weights once — they don't change during retries
+  const triedIds = new Set();
   const useWeighted = getSetting('dynamicWeight', true);
-  const weights = useWeighted ? computeWeights() : null;
 
-  for (let attempt = 0; attempt < maxRetries && tried.size < eligibleIndices.length; attempt++) {
-    // Weighted or uniform random selection over eligible indices
-    let eligiblePos;
-    do {
-      if (useWeighted) {
-        const eligibleWeights = eligibleIndices.map((i) => weights[i]);
-        eligiblePos = weightedRandomIndex(eligibleWeights);
-      } else {
-        eligiblePos = Math.floor(Math.random() * eligibleIndices.length);
-      }
-    } while (tried.has(eligiblePos));
-    tried.add(eligiblePos);
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const candidates = eligibleIds
+      .map((id) => _meta.entries.find((e) => e.id === id))
+      .filter((e) => e && !triedIds.has(e.id));
+    if (candidates.length === 0) break;
 
-    const idx = eligibleIndices[eligiblePos];
-    const entry = _meta.entries[idx];
+    let entry;
+    if (useWeighted) {
+      const weights = computeWeights();
+      const candWeights = candidates.map((e) => {
+        const curIdx = _meta.entries.indexOf(e);
+        return curIdx >= 0 ? weights[curIdx] : 1;
+      });
+      entry = candidates[weightedRandomIndex(candWeights)];
+    } else {
+      entry = candidates[Math.floor(Math.random() * candidates.length)];
+    }
+    triedIds.add(entry.id);
+
     const adapter = getStorageAdapter();
     const raw = await adapter.get(imgKey(entry.id));
 
@@ -877,12 +899,15 @@ export async function pickImage() {
       return raw;
     }
 
-    // Stale/dead entry — evict
+    // Stale/dead entry — evict by live index and also clean up original & exclusion state
     warn(`Image ${entry.id} ("${entry.name}") data missing or invalid, evicting`);
     await removeImageData(entry.id);
-    _meta.entries.splice(idx, 1);
-    // Also remove stale stats
+    try { await adapter.remove(imgOrigKey(entry.id)); } catch (_) { /* ignore */ }
+    const liveIdx = _meta.entries.findIndex((e) => e.id === entry.id);
+    if (liveIdx !== -1) _meta.entries.splice(liveIdx, 1);
     delete _stats[entry.id];
+    if (_lastSuccessId === entry.id) _lastSuccessId = null;
+    _sessionSuccessIds.delete(entry.id);
     await persistMeta();
     await persistStats();
   }
@@ -905,32 +930,31 @@ export async function addImages(files) {
 
   const existingHashes = _meta.entries
     .map((e) => {
-      if (e.hash) {
+      if (e.hash !== null && e.hash !== undefined && e.hash !== '') {
         try { return BigInt('0x' + e.hash); } catch (_) { return null; }
       }
       return null;
     })
-    .filter(Boolean);
+    .filter((h) => h !== null);
 
   const results = { added: [], skipped: 0, duplicates: 0 };
 
   for (const file of files) {
-    // Capacity check
-    if (_meta.entries.length + results.added.length >= IMAGE_POOL_CONFIG.MAX_IMAGES) {
+    // Capacity check (_meta.entries already includes newly added items)
+    if (_meta.entries.length >= IMAGE_POOL_CONFIG.MAX_IMAGES) {
       warn(`Image pool full (${IMAGE_POOL_CONFIG.MAX_IMAGES}), skipping "${file.name}"`);
       results.skipped++;
       continue;
     }
 
-    const processed = await processUploadedFile(file, [...existingHashes, ...results.added.map((e) => {
-      if (e.hash) {
-        try { return BigInt('0x' + e.hash); } catch (_) { return 0n; }
-      }
-      return 0n;
-    }).filter((h) => h !== 0n)]);
+    const processed = await processUploadedFile(file, existingHashes);
 
     if (!processed) {
       results.skipped++;
+      continue;
+    }
+    if (processed.duplicate) {
+      results.duplicates++;
       continue;
     }
 
@@ -972,6 +996,9 @@ export async function addImages(files) {
 
     _meta.entries.push(entry);
     results.added.push(entry);
+    if (entry.hash !== null && entry.hash !== undefined && entry.hash !== '') {
+      try { existingHashes.push(BigInt('0x' + entry.hash)); } catch (_) { /* noop */ }
+    }
     info(`Image "${file.name}" added to pool (id=${id}, ${processed.width}×${processed.height})`);
   }
 
@@ -1015,12 +1042,12 @@ export async function addImageFromDataURI(dataUrl, name) {
   // 3. Build existing hashes for dedup
   const existingHashes = _meta.entries
     .map((e) => {
-      if (e.hash) {
+      if (e.hash !== null && e.hash !== undefined && e.hash !== '') {
         try { return BigInt('0x' + e.hash); } catch (_) { return null; }
       }
       return null;
     })
-    .filter(Boolean);
+    .filter((h) => h !== null);
 
   // 4. Decode, compress, dHash
   return new Promise((resolve) => {
@@ -1034,9 +1061,26 @@ export async function addImageFromDataURI(dataUrl, name) {
       const { dataUrl: compressed, width, height, cropRect } = await smartCropToStandard(img);
 
       // Compress original for quota-friendly storage
-      let origDataUrl;
+      let origDataUrl = null;
+      let storedOrigW = img.naturalWidth;
+      let storedOrigH = img.naturalHeight;
+      let scaledCropRect = cropRect;
       try {
-        origDataUrl = await compressOriginal(dataUrl);
+        const comp = await compressOriginal(dataUrl);
+        origDataUrl = comp.dataUrl;
+        storedOrigW = comp.width;
+        storedOrigH = comp.height;
+        if (cropRect && img.naturalWidth > 0 && img.naturalHeight > 0
+            && (storedOrigW !== img.naturalWidth || storedOrigH !== img.naturalHeight)) {
+          const rx = storedOrigW / img.naturalWidth;
+          const ry = storedOrigH / img.naturalHeight;
+          scaledCropRect = {
+            x: Math.round(cropRect.x * rx),
+            y: Math.round(cropRect.y * ry),
+            w: Math.max(1, Math.round(cropRect.w * rx)),
+            h: Math.max(1, Math.round(cropRect.h * ry)),
+          };
+        }
       } catch (e) {
         warn(`Failed to compress original for "${name}":`, e);
         origDataUrl = null;
@@ -1058,14 +1102,14 @@ export async function addImageFromDataURI(dataUrl, name) {
       const entry = {
         id,
         name,
-        hash: hash ? hash.toString(16) : null,
+        hash: hash !== null ? hash.toString(16) : null,
         size: compressed.length,
         width,
         height,
         addedAt: Date.now(),
-        cropParams: (cropRect && origDataUrl) ? cropRect : null,
-        origWidth: img.naturalWidth,
-        origHeight: img.naturalHeight,
+        cropParams: (scaledCropRect && origDataUrl) ? scaledCropRect : null,
+        origWidth: storedOrigW,
+        origHeight: storedOrigH,
       };
 
       // Persist cropped image (must succeed)

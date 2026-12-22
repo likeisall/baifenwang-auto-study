@@ -28,6 +28,32 @@ export const SETTINGS_KEY = 'bfw_settings';
 // Progress tracker storage key
 export const PROGRESS_TRACKER_KEY = 'bfw_progress';
 
+// Study limit runtime state storage key (persists across page reloads)
+export const STUDY_LIMIT_STATE_KEY = 'bfw_study_limit_state';
+
+// Study limit (单次刷课限额) defaults and bounds
+export const STUDY_LIMIT_CONFIG = {
+  /** Default lesson count limit */
+  DEFAULT_LESSONS: 3,
+  MIN_LESSONS: 1,
+  MAX_LESSONS: 999,
+  /** Default duration limit in minutes */
+  DEFAULT_MINUTES: 30,
+  MIN_MINUTES: 1,
+  MAX_MINUTES: 1440,
+  /** Quick preset buttons in UI */
+  LESSON_PRESETS: [1, 3, 5, 10],
+  MINUTE_PRESETS: [15, 30, 60, 120],
+  /** Max age (ms) to resume a persisted limit run across page reloads */
+  RESUME_MAX_AGE_MS: 4 * 60 * 60 * 1000,
+  /** Max reload gap (seconds) credited to elapsed time on page reload */
+  REFRESH_GAP_CAP_S: 300,
+  /** Max single tick delta (seconds) to guard against OS sleep jumps */
+  TICK_MAX_DELTA_S: 60,
+  /** How often to persist elapsed seconds during timed runs (ms) */
+  PERSIST_INTERVAL_MS: 5000,
+};
+
 // Progress tracker behavior thresholds
 export const PROGRESS_TRACKER_CONFIG = {
   /** Sessions shorter than this (seconds) with 0 lessons completed are discarded on end. */
