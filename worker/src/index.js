@@ -21,6 +21,8 @@
  *   5. Deploy the worker: `cd worker && npm run deploy`
  */
 
+import { handleMonitorRequest, checkOfflineDevices, corsHeaders } from './monitor.js';
+
 // ---------------------------------------------------------------------------
 // Embedded release catalog — update on each release
 // ---------------------------------------------------------------------------
@@ -121,7 +123,7 @@ function compareVersions(a, b) {
 // ---------------------------------------------------------------------------
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
@@ -129,24 +131,28 @@ export default {
     if (request.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
-        headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'GET, OPTIONS',
-          'Access-Control-Allow-Headers': 'Accept',
-        },
+        headers: corsHeaders(),
       });
     }
+
+    // Remote monitoring API & mobile dashboard (/monitor, /api/v1/monitor/*)
+    const monitorResp = await handleMonitorRequest(request, url, path, env);
+    if (monitorResp) return monitorResp;
 
     // API index
     if (request.method === 'GET' && path === '/') {
       return json({
-        name: 'baifenwang-auto-study update API',
+        name: 'baifenwang-auto-study update & remote monitor API',
         version: 'v1',
         latestVersion: LATEST_VERSION,
         endpoints: {
           check: '/api/v1/check?version=X',
           releases: '/api/v1/releases/:version',
           download: DOWNLOAD_PATH,
+          monitorDashboard: '/monitor',
+          monitorHeartbeat: 'POST /api/v1/monitor/heartbeat',
+          monitorNotify: 'POST /api/v1/monitor/notify',
+          monitorStatus: 'GET /api/v1/monitor/status',
         },
       });
     }
@@ -187,5 +193,9 @@ export default {
     }
 
     return json({ error: 'not_found', message: 'Endpoint not found.' }, 404);
+  },
+
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(checkOfflineDevices(env));
   },
 };

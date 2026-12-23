@@ -4,11 +4,27 @@
 
 import { addImages, removeImage, clearPool, poolSize, poolCapacity, addImageFromDataURI } from '../pool/image-pool.js';
 import { findVideoElement, captureFrame, isFrameUseful } from '../utils/video-capture.js';
-import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG } from '../config.js';
+import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from '../config.js';
 import { getSetting, setSetting, onChange } from '../settings.js';
-import { normalizeLimitValue } from '../utils/study-limit.js';
+import { normalizeLimitValue, formatTargetNodeLabel } from '../utils/study-limit.js';
+import {
+  sendTestNotification,
+  getRemoteDashboardUrl,
+  onRemoteStatusChange,
+} from '../utils/remote-monitor.js';
 import { icons } from './icons.js';
-import { refreshPoolUI, appendLog, setStatus, hideStatsPopup, showExportModal, showImportModal, closeIEModal } from './builder.js';
+import {
+  refreshPoolUI,
+  appendLog,
+  setStatus,
+  hideStatsPopup,
+  showExportModal,
+  showImportModal,
+  closeIEModal,
+  getLatestCourseCatalog,
+  syncStudyLimitNodeSelection,
+  flushPendingNodeSelectRefresh,
+} from './builder.js';
 import { openFacePreview } from './face-preview.js';
 
 // ---------------------------------------------------------------------------
@@ -195,23 +211,48 @@ export function bindSettings(panel) {
     }
   });
 
-  // ---- Study limit controls (none / lessons / minutes) ----
+  // ---- Study limit controls (none / lessons / minutes / node) ----
   bindStudyLimit(panel);
+
+  // ---- Remote monitoring & push notifications ----
+  bindRemoteMonitor(panel);
 }
 
 /**
- * Bind study limit mode selector, numeric input, quick presets, and reset button.
+ * Bind study limit mode selector, numeric input, quick presets, node picker, and reset button.
  * @param {HTMLElement} panel
  */
 function bindStudyLimit(panel) {
   const segBtns = panel.querySelectorAll('.bfw-limit-seg-btn');
   const configEl = panel.querySelector('#bfw-limit-config');
+  const nodeConfigEl = panel.querySelector('#bfw-limit-node-config');
+  const nodeSelectEl = panel.querySelector('#bfw-limit-node-select');
+  const quickBtns = panel.querySelectorAll('.bfw-limit-quick-btn');
   const inputEl = panel.querySelector('#bfw-limit-value');
   const unitEl = panel.querySelector('#bfw-limit-unit');
   const presetsEl = panel.querySelector('#bfw-limit-presets');
   const resetBtn = panel.querySelector('#bfw-limit-reset');
 
   if (!segBtns.length || !configEl || !inputEl || !unitEl || !presetsEl) return;
+
+  function applySelectedNode(nodeKey) {
+    if (!nodeKey) {
+      setSetting('studyLimitNodeCourseId', '');
+      setSetting('studyLimitNodeLabel', '');
+      setSetting('studyLimitNodeKey', '');
+      return;
+    }
+
+    const catalog = getLatestCourseCatalog();
+    const targetNode = catalog?.byKey?.get(nodeKey) || null;
+    const courseId = catalog?.courseId || '';
+    const label = targetNode ? formatTargetNodeLabel(targetNode) : getSetting('studyLimitNodeLabel', '');
+
+    // Persist courseId & label before nodeKey so studyLimitNodeKey listeners see fresh metadata
+    setSetting('studyLimitNodeCourseId', courseId);
+    setSetting('studyLimitNodeLabel', label);
+    setSetting('studyLimitNodeKey', nodeKey);
+  }
 
   function renderLimitControls() {
     const mode = getSetting('studyLimitMode', 'none');
@@ -221,9 +262,18 @@ function bindStudyLimit(panel) {
 
     if (mode === 'none') {
       configEl.style.display = 'none';
+      if (nodeConfigEl) nodeConfigEl.style.display = 'none';
       return;
     }
 
+    if (mode === 'node') {
+      configEl.style.display = 'none';
+      if (nodeConfigEl) nodeConfigEl.style.display = '';
+      syncStudyLimitNodeSelection();
+      return;
+    }
+
+    if (nodeConfigEl) nodeConfigEl.style.display = 'none';
     configEl.style.display = '';
     const isLessons = mode === 'lessons';
     const currentVal = normalizeLimitValue(
@@ -265,8 +315,40 @@ function bindStudyLimit(panel) {
   segBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextMode = btn.dataset.limitMode;
-      if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes') {
+      if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes' || nextMode === 'node') {
         setSetting('studyLimitMode', nextMode);
+      }
+    });
+  });
+
+  if (nodeSelectEl) {
+    nodeSelectEl.addEventListener('change', () => {
+      applySelectedNode(nodeSelectEl.value);
+    });
+    nodeSelectEl.addEventListener('blur', () => {
+      flushPendingNodeSelectRefresh();
+    });
+  }
+
+  quickBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const catalog = getLatestCourseCatalog();
+      if (!catalog) return;
+      const curLesson = catalog.currentLesson;
+      const curChapter = catalog.currentChapter;
+      const kind = btn.dataset.quickNode;
+
+      let targetKey = '';
+      if (kind === 'current-lesson' && curLesson) {
+        targetKey = curLesson.key;
+      } else if (kind === 'current-chapter' && curChapter) {
+        targetKey = curChapter.key;
+      } else if (kind === 'next-lesson' && curLesson && curLesson.globalIndex + 1 < catalog.flatLessons.length) {
+        targetKey = catalog.flatLessons[curLesson.globalIndex + 1].key;
+      }
+
+      if (targetKey) {
+        applySelectedNode(targetKey);
       }
     });
   });
@@ -290,8 +372,277 @@ function bindStudyLimit(panel) {
   onChange('studyLimitMode', renderLimitControls);
   onChange('studyLimitLessons', renderLimitControls);
   onChange('studyLimitMinutes', renderLimitControls);
+  onChange('studyLimitNodeKey', renderLimitControls);
+  onChange('studyLimitNodeCourseId', renderLimitControls);
 
   renderLimitControls();
+}
+
+const REMOTE_CHANNEL_UI = {
+  bark: {
+    urlLabel: 'Bark 推送地址',
+    urlPlaceholder: 'https://api.day.app/你的DeviceKey',
+  },
+  telegram: {
+    urlLabel: 'Telegram Bot Token（或反代地址）',
+    urlPlaceholder: '123456:ABC-DEF...',
+    extraLabel: 'Telegram Chat ID',
+    extraPlaceholder: '接收消息的 Chat ID',
+  },
+  feishu: {
+    urlLabel: '飞书 Webhook 地址',
+    urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+    extraLabel: '签名校验 Secret（可选）',
+    extraPlaceholder: '未开启签名校验可留空',
+  },
+  dingtalk: {
+    urlLabel: '钉钉 Webhook 地址',
+    urlPlaceholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+    extraLabel: '加签 Secret（可选）',
+    extraPlaceholder: 'SEC...（未开启加签可留空）',
+  },
+  wecom: {
+    urlLabel: '企业微信 Webhook 地址',
+    urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+  },
+  serverchan: {
+    urlLabel: 'Server酱 SendKey（或完整 URL）',
+    urlPlaceholder: 'SCT...',
+  },
+  webhook: {
+    urlLabel: '自定义 Webhook URL（JSON POST）',
+    urlPlaceholder: 'https://example.com/webhook',
+  },
+};
+
+/**
+ * Bind remote monitoring & push notification settings card in the panel.
+ * @param {HTMLElement} panel
+ */
+function bindRemoteMonitor(panel) {
+  const box = panel.querySelector('#bfw-remote-box');
+  const headerToggle = panel.querySelector('#bfw-remote-header-toggle');
+  const expandBtn = panel.querySelector('#bfw-remote-expand-btn');
+  const masterToggle = panel.querySelector('#bfw-toggle-remote-monitor');
+  const badgeEl = panel.querySelector('#bfw-remote-badge');
+  const endpointEl = panel.querySelector('#bfw-remote-endpoint');
+  const tokenEl = panel.querySelector('#bfw-remote-token');
+  const deviceNameEl = panel.querySelector('#bfw-remote-device-name');
+  const channelEl = panel.querySelector('#bfw-remote-channel');
+  const urlField = panel.querySelector('#bfw-remote-url-field');
+  const urlLabel = panel.querySelector('#bfw-remote-url-label');
+  const urlInput = panel.querySelector('#bfw-remote-notify-url');
+  const extraField = panel.querySelector('#bfw-remote-extra-field');
+  const extraLabel = panel.querySelector('#bfw-remote-extra-label');
+  const extraInput = panel.querySelector('#bfw-remote-notify-extra');
+  const alertLimitEl = panel.querySelector('#bfw-remote-alert-limit');
+  const alertFaceEl = panel.querySelector('#bfw-remote-alert-face');
+  const alertStuckEl = panel.querySelector('#bfw-remote-alert-stuck');
+  const alertLessonEl = panel.querySelector('#bfw-remote-alert-lesson');
+  const reportMinEl = panel.querySelector('#bfw-remote-report-min');
+  const offlineMinEl = panel.querySelector('#bfw-remote-offline-min');
+  const testBtn = panel.querySelector('#bfw-btn-remote-test');
+  const dashboardBtn = panel.querySelector('#bfw-btn-remote-dashboard');
+  const feedbackEl = panel.querySelector('#bfw-remote-feedback');
+
+  if (!box || !masterToggle || !channelEl) return;
+
+  function setFeedback(text, kind = '') {
+    if (!feedbackEl) return;
+    feedbackEl.textContent = text;
+    feedbackEl.className = `bfw-remote-feedback${kind ? ` ${kind}` : ''}`;
+  }
+
+  function renderChannelFields() {
+    const ch = getSetting('remoteNotifyChannel', 'none');
+    channelEl.value = ch;
+    const meta = REMOTE_CHANNEL_UI[ch];
+
+    if (urlField && urlLabel && urlInput) {
+      if (meta) {
+        urlField.style.display = '';
+        urlLabel.textContent = meta.urlLabel;
+        urlInput.placeholder = meta.urlPlaceholder;
+      } else {
+        urlField.style.display = 'none';
+      }
+    }
+
+    if (extraField && extraLabel && extraInput) {
+      if (meta?.extraLabel) {
+        extraField.style.display = '';
+        extraLabel.textContent = meta.extraLabel;
+        extraInput.placeholder = meta.extraPlaceholder || '';
+      } else {
+        extraField.style.display = 'none';
+      }
+    }
+  }
+
+  function refreshDashboardButton() {
+    if (!dashboardBtn) return;
+    const url = getRemoteDashboardUrl();
+    dashboardBtn.disabled = !url;
+    dashboardBtn.title = url ? `打开远程监控看板 (${url})` : '请先填写 Cloudflare Worker 地址';
+  }
+
+  function syncInputsFromSettings() {
+    masterToggle.checked = Boolean(getSetting('remoteMonitorEnabled', false));
+    if (endpointEl && document.activeElement !== endpointEl) endpointEl.value = getSetting('remoteEndpoint', '');
+    if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = getSetting('remoteToken', '');
+    if (deviceNameEl && document.activeElement !== deviceNameEl) deviceNameEl.value = getSetting('remoteDeviceName', '');
+    if (urlInput && document.activeElement !== urlInput) urlInput.value = getSetting('remoteNotifyUrl', '');
+    if (extraInput && document.activeElement !== extraInput) extraInput.value = getSetting('remoteNotifyExtra', '');
+    if (alertLimitEl) alertLimitEl.checked = Boolean(getSetting('remoteAlertLimitReached', true));
+    if (alertFaceEl) alertFaceEl.checked = Boolean(getSetting('remoteAlertFaceFailure', true));
+    if (alertStuckEl) alertStuckEl.checked = Boolean(getSetting('remoteAlertVideoStuck', true));
+    if (alertLessonEl) alertLessonEl.checked = Boolean(getSetting('remoteAlertLessonDone', true));
+    if (reportMinEl && document.activeElement !== reportMinEl) {
+      reportMinEl.value = String(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN));
+    }
+    if (offlineMinEl && document.activeElement !== offlineMinEl) {
+      offlineMinEl.value = String(getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN));
+    }
+    renderChannelFields();
+    refreshDashboardButton();
+  }
+
+  function toggleExpanded() {
+    box.classList.toggle('expanded');
+  }
+
+  if (headerToggle) headerToggle.addEventListener('click', toggleExpanded);
+  if (expandBtn) expandBtn.addEventListener('click', toggleExpanded);
+
+  masterToggle.addEventListener('change', () => {
+    const enabled = masterToggle.checked;
+    setSetting('remoteMonitorEnabled', enabled);
+    if (enabled) {
+      // Auto-expand when user turns it on without configuring endpoint/channel yet
+      const hasConfig = Boolean(getSetting('remoteEndpoint', '') || getSetting('remoteNotifyUrl', ''));
+      if (!hasConfig) box.classList.add('expanded');
+      appendLog('远程监控与推送已开启');
+    } else {
+      appendLog('远程监控与推送已关闭');
+    }
+  });
+
+  if (endpointEl) {
+    endpointEl.addEventListener('change', () => {
+      setSetting('remoteEndpoint', endpointEl.value.trim());
+      refreshDashboardButton();
+    });
+  }
+  if (tokenEl) {
+    tokenEl.addEventListener('change', () => {
+      setSetting('remoteToken', tokenEl.value.trim());
+      refreshDashboardButton();
+    });
+  }
+  if (deviceNameEl) {
+    deviceNameEl.addEventListener('change', () => {
+      setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
+    });
+  }
+  channelEl.addEventListener('change', () => {
+    setSetting('remoteNotifyChannel', channelEl.value);
+    renderChannelFields();
+  });
+  if (urlInput) {
+    urlInput.addEventListener('change', () => {
+      setSetting('remoteNotifyUrl', urlInput.value.trim());
+    });
+  }
+  if (extraInput) {
+    extraInput.addEventListener('change', () => {
+      setSetting('remoteNotifyExtra', extraInput.value.trim());
+    });
+  }
+
+  if (alertLimitEl) alertLimitEl.addEventListener('change', () => setSetting('remoteAlertLimitReached', alertLimitEl.checked));
+  if (alertFaceEl) alertFaceEl.addEventListener('change', () => setSetting('remoteAlertFaceFailure', alertFaceEl.checked));
+  if (alertStuckEl) alertStuckEl.addEventListener('change', () => setSetting('remoteAlertVideoStuck', alertStuckEl.checked));
+  if (alertLessonEl) alertLessonEl.addEventListener('change', () => setSetting('remoteAlertLessonDone', alertLessonEl.checked));
+
+  if (reportMinEl) {
+    reportMinEl.addEventListener('change', () => {
+      const raw = Number(reportMinEl.value);
+      const clamped = Number.isFinite(raw)
+        ? Math.min(REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(raw)))
+        : REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN;
+      reportMinEl.value = String(clamped);
+      setSetting('remoteReportIntervalMin', clamped);
+    });
+  }
+
+  if (offlineMinEl) {
+    offlineMinEl.addEventListener('change', () => {
+      const raw = Number(offlineMinEl.value);
+      const clamped = Number.isFinite(raw)
+        ? Math.min(REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(raw)))
+        : REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN;
+      offlineMinEl.value = String(clamped);
+      setSetting('remoteOfflineThresholdMin', clamped);
+    });
+  }
+
+  if (testBtn) {
+    testBtn.addEventListener('click', async () => {
+      // Flush any unblurred input edits before testing
+      if (endpointEl) setSetting('remoteEndpoint', endpointEl.value.trim());
+      if (tokenEl) setSetting('remoteToken', tokenEl.value.trim());
+      if (deviceNameEl) setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
+      if (urlInput) setSetting('remoteNotifyUrl', urlInput.value.trim());
+      if (extraInput) setSetting('remoteNotifyExtra', extraInput.value.trim());
+      refreshDashboardButton();
+
+      testBtn.disabled = true;
+      setFeedback('正在发送测试推送…');
+      try {
+        const res = await sendTestNotification();
+        setFeedback(res.message, res.ok ? 'ok' : 'error');
+        appendLog(res.ok ? `远程监控测试成功：${res.message}` : `远程监控测试失败：${res.message}`);
+      } catch (e) {
+        setFeedback(`测试异常：${e?.message || e}`, 'error');
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+  }
+
+  if (dashboardBtn) {
+    dashboardBtn.addEventListener('click', () => {
+      const url = getRemoteDashboardUrl();
+      if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    });
+  }
+
+  onRemoteStatusChange((st) => {
+    if (!badgeEl) return;
+    badgeEl.textContent = st.text || '未开启';
+    badgeEl.className = `bfw-remote-badge${st.state && st.state !== 'idle' ? ` is-${st.state}` : ''}`;
+  });
+
+  // Sync UI when settings change programmatically (e.g. ZIP import)
+  for (const key of [
+    'remoteMonitorEnabled',
+    'remoteEndpoint',
+    'remoteToken',
+    'remoteDeviceName',
+    'remoteNotifyChannel',
+    'remoteNotifyUrl',
+    'remoteNotifyExtra',
+    'remoteAlertLimitReached',
+    'remoteAlertFaceFailure',
+    'remoteAlertVideoStuck',
+    'remoteAlertLessonDone',
+    'remoteReportIntervalMin',
+    'remoteOfflineThresholdMin',
+  ]) {
+    onChange(key, syncInputsFromSettings);
+  }
+
+  syncInputsFromSettings();
 }
 
 /**

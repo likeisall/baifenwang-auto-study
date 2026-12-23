@@ -3076,6 +3076,7 @@ export const STYLES = `
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
@@ -3109,11 +3110,12 @@ export const STYLES = `
     border: none;
     color: #a6adc8;
     font-size: 10px;
-    padding: 3px 7px;
-    border-radius: 4px;
+    padding: 3px 6px;
+    border-radius: 3px;
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
     line-height: 1.2;
+    white-space: nowrap;
   }
 
   .bfw-limit-seg-btn:hover {
@@ -3126,10 +3128,66 @@ export const STYLES = `
     font-weight: 600;
   }
 
-  .bfw-limit-config {
+  .bfw-limit-config,
+  .bfw-limit-node-config {
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .bfw-limit-node-quick {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
+  .bfw-limit-quick-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .bfw-limit-quick-btn:disabled:hover {
+    background: #313244;
+    color: #bac2de;
+  }
+
+  .bfw-limit-node-select {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 11px;
+    line-height: 1.3;
+    outline: none;
+    cursor: pointer;
+    text-overflow: ellipsis;
+  }
+
+  .bfw-limit-node-select:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-node-select optgroup {
+    background: #1e1e2e;
+    color: #89b4fa;
+    font-weight: 600;
+  }
+
+  .bfw-limit-node-select option {
+    background: #181825;
+    color: #cdd6f4;
+    font-weight: 400;
+  }
+
+  .bfw-limit-node-hint {
+    font-size: 10px;
+    color: #7f849c;
+    line-height: 1.3;
   }
 
   .bfw-limit-input-row {
@@ -3269,5 +3327,207 @@ export const STYLES = `
   .bfw-limit-detail {
     font-size: 10px;
     color: #a6adc8;
+  }
+
+  /* ================================================================
+   * Remote Monitor & Push Notifications (远程监控与推送)
+   * ================================================================ */
+
+  .bfw-remote-box {
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bfw-remote-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-remote-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    cursor: pointer;
+    flex: 1;
+  }
+
+  .bfw-remote-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-remote-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #89b4fa;
+  }
+
+  .bfw-remote-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #313244;
+    color: #a6adc8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 110px;
+  }
+
+  .bfw-remote-badge.is-ok {
+    background: rgba(166, 227, 161, 0.16);
+    color: #a6e3a1;
+  }
+
+  .bfw-remote-badge.is-direct {
+    background: rgba(137, 180, 250, 0.16);
+    color: #89b4fa;
+  }
+
+  .bfw-remote-badge.is-error {
+    background: rgba(243, 139, 168, 0.16);
+    color: #f38ba8;
+  }
+
+  .bfw-remote-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .bfw-remote-expand-btn {
+    background: transparent;
+    border: none;
+    color: #a6adc8;
+    cursor: pointer;
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.15s, color 0.15s;
+  }
+
+  .bfw-remote-expand-btn:hover {
+    color: #cdd6f4;
+  }
+
+  .bfw-remote-box.expanded .bfw-remote-expand-btn {
+    transform: rotate(180deg);
+  }
+
+  .bfw-remote-body {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 6px;
+    border-top: 1px dashed #313244;
+  }
+
+  .bfw-remote-box.expanded .bfw-remote-body {
+    display: flex;
+  }
+
+  .bfw-remote-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .bfw-remote-field label {
+    font-size: 10px;
+    color: #a6adc8;
+  }
+
+  .bfw-remote-input,
+  .bfw-remote-select {
+    width: 100%;
+    padding: 5px 7px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 11px;
+    outline: none;
+    box-sizing: border-box;
+  }
+
+  .bfw-remote-input:focus,
+  .bfw-remote-select:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-remote-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .bfw-remote-checks {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 8px;
+    padding: 4px 0 2px;
+  }
+
+  .bfw-remote-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    color: #bac2de;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .bfw-remote-check input {
+    accent-color: #89b4fa;
+    margin: 0;
+  }
+
+  .bfw-remote-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .bfw-remote-actions .bfw-btn {
+    flex: 1;
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+
+  .bfw-remote-actions .bfw-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .bfw-remote-feedback {
+    font-size: 10px;
+    min-height: 14px;
+    color: #a6adc8;
+    line-height: 1.3;
+  }
+
+  .bfw-remote-feedback.ok {
+    color: #a6e3a1;
+  }
+
+  .bfw-remote-feedback.error {
+    color: #f38ba8;
   }
 `;

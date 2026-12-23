@@ -54,6 +54,33 @@ export const STUDY_LIMIT_CONFIG = {
   PERSIST_INTERVAL_MS: 5000,
 };
 
+// Remote monitor device ID storage key
+export const REMOTE_DEVICE_ID_KEY = 'bfw_remote_device_id';
+
+// Remote monitoring & push notification defaults and bounds
+export const REMOTE_MONITOR_CONFIG = {
+  /** Heartbeat upload interval to Cloudflare Worker (ms) */
+  HEARTBEAT_INTERVAL_MS: 60 * 1000,
+  /** Minimum interval between triggered heartbeats (ms) */
+  HEARTBEAT_MIN_GAP_MS: 10 * 1000,
+  /** Seconds without video currentTime advancing before firing stuck alert */
+  STUCK_NO_PROGRESS_S: 180,
+  /** Cooldown between duplicate alerts of the same event type (ms) */
+  EVENT_COOLDOWN_MS: 120 * 1000,
+  /** Default periodic progress report interval in minutes (0 = disabled) */
+  DEFAULT_REPORT_INTERVAL_MIN: 30,
+  MIN_REPORT_INTERVAL_MIN: 0,
+  MAX_REPORT_INTERVAL_MIN: 240,
+  /** Default Worker offline alert threshold in minutes */
+  DEFAULT_OFFLINE_THRESHOLD_MIN: 3,
+  MIN_OFFLINE_THRESHOLD_MIN: 2,
+  MAX_OFFLINE_THRESHOLD_MIN: 60,
+  /** Max recent log lines included in heartbeat payload */
+  MAX_LOG_LINES: 20,
+  /** Request timeout for remote push/heartbeat calls (ms) */
+  REQUEST_TIMEOUT_MS: 12000,
+};
+
 // Progress tracker behavior thresholds
 export const PROGRESS_TRACKER_CONFIG = {
   /** Sessions shorter than this (seconds) with 0 lessons completed are discarded on end. */

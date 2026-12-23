@@ -8,7 +8,7 @@
  * Reserved for future expansion: auto-course (自动刷课) settings group.
  */
 
-import { SETTINGS_KEY, STUDY_LIMIT_CONFIG } from './config.js';
+import { SETTINGS_KEY, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from './config.js';
 import { info, debug, warn } from './utils/logger.js';
 import { getStorageAdapter } from './utils/storage-adapter.js';
 
@@ -27,14 +27,48 @@ const DEFAULTS = {
   // ---- Auto-course (自动刷课) ----
   /** Enable auto-course processor — auto-plays course videos and monitors progress */
   autoCourse: false,
-  /** Study limit mode: 'none' | 'lessons' | 'minutes' */
+  /** Study limit mode: 'none' | 'lessons' | 'minutes' | 'node' */
   studyLimitMode: 'none',
   /** Target lessons per run when studyLimitMode === 'lessons' */
   studyLimitLessons: STUDY_LIMIT_CONFIG.DEFAULT_LESSONS,
   /** Target duration (minutes) per run when studyLimitMode === 'minutes' */
   studyLimitMinutes: STUDY_LIMIT_CONFIG.DEFAULT_MINUTES,
+  /** Target course node key when studyLimitMode === 'node' ('chapter:...' or 'lesson:...') */
+  studyLimitNodeKey: '',
+  /** Course ID that studyLimitNodeKey belongs to (prevents cross-course false stop) */
+  studyLimitNodeCourseId: '',
+  /** Cached display label for the selected target node (shown before React course tree loads) */
+  studyLimitNodeLabel: '',
   /** Prevent the site from detecting tab-switch / window minimization */
   disableVisibilityCheck: false,
+
+  // ---- Remote monitoring & notifications (远程监控与推送) ----
+  /** Master toggle for remote heartbeats and push notifications */
+  remoteMonitorEnabled: false,
+  /** Cloudflare Worker base URL for status dashboard, offline alerts, and CORS-free webhook relay */
+  remoteEndpoint: '',
+  /** Optional Worker MONITOR_TOKEN for authenticated API calls */
+  remoteToken: '',
+  /** Human-readable device label displayed in alerts and dashboard */
+  remoteDeviceName: '',
+  /** Push channel: 'none'|'bark'|'telegram'|'feishu'|'dingtalk'|'wecom'|'serverchan'|'webhook' */
+  remoteNotifyChannel: 'none',
+  /** Channel target URL / SendKey / Telegram Bot Token */
+  remoteNotifyUrl: '',
+  /** Extra parameter: Telegram Chat ID, or optional DingTalk/Feishu signing secret */
+  remoteNotifyExtra: '',
+  /** Alert when reaching study limit or target node */
+  remoteAlertLimitReached: true,
+  /** Alert when face verification retries exhaust / need manual intervention */
+  remoteAlertFaceFailure: true,
+  /** Alert when video stalls, fails to auto-resume, or tab goes offline */
+  remoteAlertVideoStuck: true,
+  /** Notify each time a lesson finishes */
+  remoteAlertLessonDone: true,
+  /** Periodic progress report interval in minutes (0 = disabled) */
+  remoteReportIntervalMin: REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN,
+  /** Minutes without heartbeat before Worker triggers an offline alert */
+  remoteOfflineThresholdMin: REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN,
 
   // ---- Image pool ----
   /** Enable weighted random selection based on per-image quality stats */
@@ -80,7 +114,10 @@ export async function loadSettings() {
   }
 
   loaded = true;
-  info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, studyLimit=${state.studyLimitMode}(${state.studyLimitLessons}课/${state.studyLimitMinutes}分), disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
+  const limitInfo = state.studyLimitMode === 'node'
+    ? `node(${state.studyLimitNodeLabel || state.studyLimitNodeKey || '未选'})`
+    : `${state.studyLimitMode}(${state.studyLimitLessons}课/${state.studyLimitMinutes}分)`;
+  info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, studyLimit=${limitInfo}, disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
 }
 
 /**
