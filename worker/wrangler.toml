@@ -9,12 +9,10 @@ enabled = true
 [triggers]
 crons = ["*/2 * * * *"]
 
-# Optional (recommended for persistent status dashboard & Cron offline alerts):
-# 1. Run: wrangler kv namespace create MONITOR_KV
-# 2. Uncomment below and fill in the generated id:
-# [[kv_namespaces]]
-# binding = "MONITOR_KV"
-# id = "<your-kv-namespace-id>"
+# Persistent status dashboard & Cron offline alerts KV binding
+[[kv_namespaces]]
+binding = "MONITOR_KV"
+id = "3726e1860561409fb573c61fbb6b0eea"
 #
 # Optional authentication secret (recommended):
 #   wrangler secret put MONITOR_TOKEN
