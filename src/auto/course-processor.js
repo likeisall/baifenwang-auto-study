@@ -29,6 +29,7 @@ import {
   recordCompletedLessons,
   updateLimitConfig,
   resetLimitState,
+  flushLimitStateSync,
   buildLimitSnapshot,
   normalizeLimitValue,
   buildCourseCatalog,
@@ -37,6 +38,11 @@ import {
   evaluateNodeLimitOnProgress,
   evaluateNodeLimitOnVideoEnded,
 } from '../utils/study-limit.js';
+import {
+  suspendFaceAutoForLimit,
+  resumeFaceAutoFromLimit,
+  isFaceModalVisible,
+} from './processor.js';
 import {
   startRemoteMonitor,
   stopRemoteMonitor,
@@ -122,7 +128,7 @@ let lastLimitReachedSummary = null;
 /** @type {boolean} Guard to avoid overwriting limit-reached status in onChange */
 let stoppingByLimit = false;
 
-/** @type {number} Timestamp of last lesson counted via onVideoEnded (dedup window) */
+/** @type {number} Timestamp of last lesson counted via onVideoEnded fallback (when React unavailable) */
 let lastEndedCountAt = 0;
 
 /** @type {number|null} Last observed React completedLessons for currentCourseId */
@@ -139,6 +145,183 @@ let postLimitStopUntil = 0;
 
 /** Count of suppressed auto-next play() events in the current post-stop window */
 let postLimitAutoPauseCount = 0;
+
+/** Delayed re-check timer after video ended to verify Baifenwang server/React reached 100% */
+let endedRecheckTimer = 0;
+
+/** Effective playback & buffer-stall tracker */
+let lastObservedPlayTime = -1;
+let lastPlayTimeAdvancedAt = 0;
+let stallRecoveryStage = 0; // 0 = healthy, 1 = nudged, 2 = reloaded stream, 3 = page reload attempted
+let stallReloadLimitLogged = false;
+
+const STALL_RELOAD_STORAGE_KEY = 'bfw_stall_reloads';
+
+function resetStallTracker() {
+  lastObservedPlayTime = -1;
+  lastPlayTimeAdvancedAt = 0;
+  stallRecoveryStage = 0;
+  stallReloadLimitLogged = false;
+}
+
+/**
+ * Determine whether the video is genuinely advancing playback right now.
+ * Returns a human-readable `pausedReason` when duration timing should be frozen.
+ *
+ * @param {number} [now=Date.now()]
+ * @returns {{ active: boolean, pausedReason: string|null }}
+ */
+function getActivePlaybackState(now = Date.now()) {
+  if (isFaceModalVisible()) {
+    return { active: false, pausedReason: '人脸验证中，计时已暂停' };
+  }
+  if (!videoEl || !document.contains(videoEl)) {
+    return { active: false, pausedReason: '等待视频加载，计时已暂停' };
+  }
+  if (videoEl.ended) {
+    return { active: false, pausedReason: '等待切课/同步进度，计时已暂停' };
+  }
+  if (videoEl.paused) {
+    return { active: false, pausedReason: '视频已暂停，计时已暂停' };
+  }
+  if (videoEl.readyState < 2) {
+    return { active: false, pausedReason: '视频缓冲中，计时已暂停' };
+  }
+  if (lastPlayTimeAdvancedAt === 0 || (now - lastPlayTimeAdvancedAt) > 5000) {
+    return { active: false, pausedReason: '缓冲卡顿中，计时已暂停' };
+  }
+  return { active: true, pausedReason: null };
+}
+
+/**
+ * Check whether an automatic page reload is allowed within the rate-limit window.
+ * Prevents infinite reload loops if the network or site is down.
+ * @param {number} [now=Date.now()]
+ * @returns {boolean}
+ */
+function consumeStallPageReloadBudget(now = Date.now()) {
+  try {
+    const raw = sessionStorage.getItem(STALL_RELOAD_STORAGE_KEY);
+    const prev = raw ? JSON.parse(raw) : [];
+    const recent = Array.isArray(prev)
+      ? prev.filter((ts) => typeof ts === 'number' && (now - ts) < COURSE_CONFIG.STALL_RELOAD_WINDOW_MS)
+      : [];
+    if (recent.length >= COURSE_CONFIG.STALL_MAX_PAGE_RELOADS) {
+      return false;
+    }
+    recent.push(now);
+    sessionStorage.setItem(STALL_RELOAD_STORAGE_KEY, JSON.stringify(recent));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Observe video `currentTime` and perform tiered recovery when the player is
+ * unpaused (`paused === false`) yet frozen on browser cache / HLS buffering.
+ *
+ * Stage 1 (25s): micro-seek nudge + play()
+ * Stage 2 (55s): reload <video> stream & restore position + play()
+ * Stage 3 (105s): rate-limited page reload to clear dead player cache
+ *
+ * @param {{ currentTime: number, duration: number, paused: boolean, ended: boolean }} videoInfo
+ * @param {number} [now=Date.now()]
+ */
+function checkBufferStallAndRecover(videoInfo, now = Date.now()) {
+  if (!videoEl || !document.contains(videoEl) || videoInfo.duration <= 0 || videoInfo.ended) {
+    resetStallTracker();
+    return;
+  }
+
+  // Face verification modal or intentional pause is not a buffer stall
+  if (isFaceModalVisible() || videoInfo.paused) {
+    lastObservedPlayTime = videoInfo.currentTime;
+    lastPlayTimeAdvancedAt = 0;
+    stallRecoveryStage = 0;
+    return;
+  }
+
+  // Video is genuinely advancing — mark healthy
+  if (lastObservedPlayTime < 0) {
+    lastObservedPlayTime = videoInfo.currentTime;
+    lastPlayTimeAdvancedAt = now;
+    stallRecoveryStage = 0;
+    return;
+  }
+
+  if (Math.abs(videoInfo.currentTime - lastObservedPlayTime) >= 0.25) {
+    lastObservedPlayTime = videoInfo.currentTime;
+    lastPlayTimeAdvancedAt = now;
+    stallRecoveryStage = 0;
+    stallReloadLimitLogged = false;
+    return;
+  }
+
+  if (lastPlayTimeAdvancedAt === 0) {
+    lastPlayTimeAdvancedAt = now;
+    return;
+  }
+
+  // Only perform active recovery when autoCourse is ON
+  if (!running || !getSetting('autoCourse', false)) return;
+
+  const stalledSec = (now - lastPlayTimeAdvancedAt) / 1000;
+
+  if (stalledSec >= COURSE_CONFIG.STALL_PAGE_RELOAD_S && stallRecoveryStage < 3) {
+    stallRecoveryStage = 3;
+    if (consumeStallPageReloadBudget(now)) {
+      warn(`Course: video buffer frozen for ${Math.round(stalledSec)}s — reloading page to clear cache`);
+      appendLog(`视频缓存卡死 ${Math.round(stalledSec)} 秒无进度，正在自动刷新页面恢复`);
+      try { flushLimitStateSync(); } catch { /* noop */ }
+      window.location.reload();
+    } else if (!stallReloadLimitLogged) {
+      stallReloadLimitLogged = true;
+      const msg = `视频持续卡死且自动刷新已达上限（10分钟内 ${COURSE_CONFIG.STALL_MAX_PAGE_RELOADS} 次），请检查网络或手动刷新`;
+      warn('Course: stall auto-reload rate limit reached — manual intervention needed');
+      appendLog(msg);
+      notifyVideoStuck(msg);
+    }
+    return;
+  }
+
+  if (stalledSec >= COURSE_CONFIG.STALL_RELOAD_STREAM_S && stallRecoveryStage < 2) {
+    stallRecoveryStage = 2;
+    warn(`Course: video buffer frozen for ${Math.round(stalledSec)}s — reloading video stream`);
+    appendLog(`视频缓冲卡顿 ${Math.round(stalledSec)} 秒无进度，正在重新加载视频流`);
+    try {
+      const resumeAt = videoEl.currentTime;
+      videoEl.load();
+      if (Number.isFinite(resumeAt) && resumeAt > 0) {
+        videoEl.currentTime = Math.max(0, resumeAt - 1);
+      }
+      Promise.resolve(videoEl.play()).catch((e) => {
+        warn('Course: stall stream-reload play() rejected:', e);
+        tryClickPlay();
+      });
+    } catch (e) {
+      warn('Course: stall stream-reload failed:', e);
+      tryClickPlay();
+    }
+    return;
+  }
+
+  if (stalledSec >= COURSE_CONFIG.STALL_NUDGE_THRESHOLD_S && stallRecoveryStage < 1) {
+    stallRecoveryStage = 1;
+    warn(`Course: video buffer stalled for ${Math.round(stalledSec)}s — nudging playback`);
+    appendLog(`检测到缓冲卡住 ${Math.round(stalledSec)} 秒（计时已暂停），尝试恢复播放`);
+    try {
+      if (videoEl.currentTime > 0.5) {
+        videoEl.currentTime = Math.max(0, videoEl.currentTime - 0.5);
+      }
+      Promise.resolve(videoEl.play()).catch((e) => {
+        warn('Course: stall nudge play() rejected:', e);
+      });
+    } catch (e) {
+      warn('Course: stall nudge failed:', e);
+    }
+  }
+}
 
 function getConfiguredLimitTarget(mode) {
   return mode === 'lessons'
@@ -169,13 +352,16 @@ function refreshCourseCatalog(courseId) {
   return latestCourseCatalog;
 }
 
-function pushStudyLimitUI(videoProgress = null) {
+function pushStudyLimitUI(videoProgress = null, timerPausedHint = null) {
   const mode = getSetting('studyLimitMode', 'none');
   const lessonsTarget = getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS);
   const minutesTarget = getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES);
   const autoCourseEnabled = getSetting('autoCourse', false);
   const nodeCfg = getConfiguredNodeLimit();
   const vidPct = videoProgress !== null ? videoProgress : getVideoInfo().progress;
+  const hint = (mode === 'minutes' && autoCourseEnabled)
+    ? (timerPausedHint !== null ? timerPausedHint : getActivePlaybackState().pausedReason)
+    : null;
   const snapshot = buildLimitSnapshot(
     mode,
     lessonsTarget,
@@ -187,6 +373,7 @@ function pushStudyLimitUI(videoProgress = null) {
       catalog: latestCourseCatalog,
       videoProgress: vidPct,
     },
+    hint,
   );
   updateStudyLimitUI(snapshot);
   updateMonitorSnapshot({ limitSnapshot: snapshot });
@@ -209,18 +396,21 @@ function startLimitTimerIfNeeded() {
       stopLimitTimer();
       return;
     }
-    const { reached } = tickLimitTime();
+    const { active, pausedReason } = getActivePlaybackState();
+    const { reached } = tickLimitTime(Date.now(), active);
     if (reached) {
       const targetMin = getConfiguredLimitTarget('minutes');
-      handleLimitReached(`已达时长目标（${targetMin} 分钟）`);
+      handleLimitReached(`已达有效时长目标（${targetMin} 分钟）`);
     } else {
-      pushStudyLimitUI();
+      pushStudyLimitUI(null, pausedReason);
     }
   }, 1000);
 }
 
 /**
- * Pause video and turn off autoCourse + faceAutoClick when the study limit is met.
+ * Pause video and stop autoCourse when the study limit is met.
+ * Face auto-click is suspended in memory ONLY (the user's `faceAutoClick`
+ * setting stays checked and automatically resumes on the next study run).
  * @param {string} reasonText
  */
 function handleLimitReached(reasonText) {
@@ -232,6 +422,8 @@ function handleLimitReached(reasonText) {
   playRetryTimer = 0;
   clearTimeout(stuckTimer);
   stuckTimer = 0;
+  clearTimeout(endedRecheckTimer);
+  endedRecheckTimer = 0;
   resumeAttempts = 0;
 
   // Suppress platform's immediate auto-next playback right after hitting the limit
@@ -247,18 +439,20 @@ function handleLimitReached(reasonText) {
     }
   }
 
+  // Suspend face auto-click in memory without unchecking the user's setting
+  suspendFaceAutoForLimit();
+
   resetLimitState();
   lastLimitReachedSummary = reasonText;
 
   try {
     setSetting('autoCourse', false);
-    setSetting('faceAutoClick', false);
   } finally {
     stoppingByLimit = false;
   }
 
   info(`Course: study limit reached — ${reasonText}`);
-  appendLog(`🎯 ${reasonText}，已暂停视频并关闭自动刷课与人脸验证`);
+  appendLog(`🎯 ${reasonText}，已暂停视频并停止自动刷课（过人脸设置已保留）`);
   setStatus(false, `已达目标 — ${reasonText}`);
   pushStudyLimitUI();
   notifyLimitReached(reasonText);
@@ -272,6 +466,7 @@ function activateStudyLimitRun() {
   lastLimitReachedSummary = null;
   postLimitStopUntil = 0;
   postLimitAutoPauseCount = 0;
+  resumeFaceAutoFromLimit();
 
   if (mode === 'none') {
     stopLimitTimer();
@@ -308,7 +503,7 @@ function activateStudyLimitRun() {
   const { resumed, reached } = initOrResumeLimit(mode, targetVal);
 
   if (reached) {
-    const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+    const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达有效时长目标（${targetVal} 分钟）`;
     handleLimitReached(label);
     return;
   }
@@ -319,8 +514,8 @@ function activateStudyLimitRun() {
       : `刷课限额已启动：目标 ${targetVal} 节课`);
   } else {
     appendLog(resumed
-      ? `刷课限额已续计：目标 ${targetVal} 分钟`
-      : `刷课限额已启动：目标 ${targetVal} 分钟`);
+      ? `刷课限额已续计：目标 ${targetVal} 分钟（仅计有效播放）`
+      : `刷课限额已启动：目标 ${targetVal} 分钟（仅计有效播放）`);
   }
 
   startLimitTimerIfNeeded();
@@ -797,6 +992,9 @@ function pushProgress() {
   const courseProgress = parseCourseProgress();
   const videoInfo = getVideoInfo();
 
+  // Track effective playback & auto-recover from cache/buffer freezes
+  checkBufferStallAndRecover(videoInfo);
+
   // Detect course transition (SPA navigation to a new course).
   // When the platform auto-navigates to the next course after face
   // verification, reset the no-repeat exclusion so images used in the
@@ -805,6 +1003,7 @@ function pushProgress() {
   if (currentCourseId && courseProgress.courseId && currentCourseId !== courseProgress.courseId) {
     debug(`Course: transition detected "${currentCourseId}" → "${courseProgress.courseId}" — resetting no-repeat state`);
     resetNoRepeatState();
+    resetStallTracker();
     currentCourseId = courseProgress.courseId;
     lastReactCompletedLessons = courseProgress.totalLessons > 0 ? courseProgress.completedLessons : null;
     courseTransitioned = true;
@@ -839,24 +1038,29 @@ function pushProgress() {
     }
   }
 
-  // Fallback lesson counter for study limit when platform advances without firing video `ended`
+  // Primary lesson counter for study limit: trust Baifenwang's real React
+  // `studyStatus === 3` (100% completed) count rather than raw <video> `ended`
+  // events, which can fire prematurely when browser cache/buffering glitches.
   if (courseProgress.totalLessons > 0) {
     if (lastReactCompletedLessons !== null
         && courseProgress.completedLessons > lastReactCompletedLessons
         && getSetting('autoCourse', false)
-        && getSetting('studyLimitMode', 'none') === 'lessons'
-        && Date.now() - lastEndedCountAt > 5000) {
+        && getSetting('studyLimitMode', 'none') === 'lessons') {
       const delta = courseProgress.completedLessons - lastReactCompletedLessons;
-      const { reached } = recordCompletedLessons(delta);
+      const { reached, state } = recordCompletedLessons(delta);
+      lastReactCompletedLessons = courseProgress.completedLessons;
       if (reached) {
         const targetLessons = getConfiguredLimitTarget('lessons');
-        lastReactCompletedLessons = courseProgress.completedLessons;
         handleLimitReached(`已达节数目标（${targetLessons} 节）`);
         return;
       }
+      if (state) {
+        appendLog(`刷课限额进度：已真实完成 ${state.completedLessons}/${state.target} 节`);
+      }
       pushStudyLimitUI(videoInfo.progress);
+    } else {
+      lastReactCompletedLessons = courseProgress.completedLessons;
     }
-    lastReactCompletedLessons = courseProgress.completedLessons;
   }
 
   // Evaluate target-node stop condition on React state / chapter progression updates
@@ -917,6 +1121,11 @@ function onVideoPlay() {
   }
 
   resumeAttempts = 0;
+  if (videoEl) {
+    lastObservedPlayTime = videoEl.currentTime || 0;
+    lastPlayTimeAdvancedAt = Date.now();
+    stallRecoveryStage = 0;
+  }
   scheduleStuckCheck();
   pushProgress();
 }
@@ -924,17 +1133,26 @@ function onVideoPlay() {
 function onVideoPause() {
   if (!running) return;
   scheduleStuckCheck();
+  if (getSetting('studyLimitMode', 'none') === 'minutes') {
+    pushStudyLimitUI(null, '视频已暂停，计时已暂停');
+  }
 }
 
 function onVideoEnded() {
   clearTimeout(stuckTimer);
+  clearTimeout(endedRecheckTimer);
+  endedRecheckTimer = 0;
+
+  const videoInfo = getVideoInfo();
   const courseProgress = parseCourseProgress();
   // Capture catalog + ended lesson BEFORE invalidating cache or letting platform navigate
   const catalogBeforeNav = refreshCourseCatalog(courseProgress.courseId);
   const endedLessonKey = catalogBeforeNav?.currentLesson?.key || null;
+  const endedLessonName = courseProgress.currentName || '';
+  const prevCompleted = courseProgress.completedLessons;
 
-  appendLog(`视频播放完成 (${courseProgress.currentName || '当前课程'})`);
-  info(`Course: video ended — ${courseProgress.currentName}`);
+  appendLog(`视频播放完成 (${endedLessonName || '当前课程'})`);
+  info(`Course: video ended — ${endedLessonName}`);
 
   updateCourseProgress({
     ...courseProgress,
@@ -947,21 +1165,86 @@ function onVideoEnded() {
     courseId: courseProgress.courseId,
     courseName: courseProgress.courseName,
     currentChapter: courseProgress.currentChapter,
-    currentLesson: courseProgress.currentName,
+    currentLesson: endedLessonName,
     completedLessons: courseProgress.completedLessons,
     totalLessons: courseProgress.totalLessons,
     videoProgress: 100,
     videoPaused: false,
   });
 
-  // Re-invalidate cache — platform may navigate to next lesson
+  // Re-invalidate cache — platform may update React studyStatus or navigate to next lesson
   invalidateCourseCache();
 
-  // Check study limit on video end
   if (!running || !getSetting('autoCourse', false)) return;
+
   const limitMode = getSetting('studyLimitMode', 'none');
+
+  // Node mode immediate stop check (only fires right away if target is confirmed >=98% / studyStatus=3
+  // or if replaying an already-completed target; otherwise waits for the sync recheck below).
+  if (limitMode === 'node') {
+    const nodeEval = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
+    if (nodeEval.reached) {
+      handleLimitReached(nodeEval.reason || '已刷完目标节点');
+      return;
+    }
+    if (nodeEval.pendingSync) {
+      appendLog(`目标节点视频已播完，等待百分网同步 100% 进度后再确认停止…`);
+    }
+    pushStudyLimitUI(100);
+  }
+
+  // When React course tree is available, verify real 100% completion (studyStatus === 3)
+  // after a short sync delay instead of blindly trusting <video> `ended`.
+  if (courseProgress.totalLessons > 0) {
+    endedRecheckTimer = setTimeout(() => {
+      endedRecheckTimer = 0;
+      if (!running || !getSetting('autoCourse', false)) return;
+
+      invalidateCourseCache();
+      const fresh = parseCourseProgress();
+      // Let pushProgress() process any real completedLessons / node completion first
+      pushProgress();
+
+      // If autoCourse was stopped by reaching the real target, we're done
+      if (!getSetting('autoCourse', false)) return;
+
+      // Still on the exact same lesson AND total completed count didn't increase
+      // AND React shows currentPct < 100 -> server didn't record 100% (cache/network drop)!
+      if (endedLessonName
+          && fresh.currentName === endedLessonName
+          && fresh.completedLessons <= prevCompleted
+          && fresh.currentPct < 100
+          && videoEl && videoEl.ended) {
+        warn(`Course: "${endedLessonName}" ended but platform progress is ${fresh.currentPct}% (<100%), replaying to complete`);
+        appendLog(`⚠️ 视频已播完但百分网进度仅 ${fresh.currentPct}%（未达 100%），不计入完成，正在重播补全`);
+        try {
+          videoEl.currentTime = 0;
+          Promise.resolve(videoEl.play()).catch((e) => {
+            warn('Course: incomplete-lesson replay play() rejected:', e);
+            tryClickPlay();
+          });
+        } catch (e) {
+          warn('Course: incomplete-lesson replay failed:', e);
+        }
+        return;
+      }
+
+      // Lesson genuinely completed or platform moved on — notify remote monitor
+      notifyLessonCompleted(endedLessonName || '当前课时');
+    }, COURSE_CONFIG.ENDED_SYNC_RECHECK_MS);
+    return;
+  }
+
+  // Fallback ONLY when React course data is completely unavailable:
+  // require actual playback to have reached >=95% of duration before counting.
   let stoppedByLimit = false;
   let limitHint = '';
+  const reachedEnd = videoInfo.duration > 0 && videoInfo.currentTime >= videoInfo.duration * 0.95;
+  if (!reachedEnd) {
+    warn(`Course: video ended prematurely (${videoInfo.progress}%), not counting towards lesson limit`);
+    appendLog(`⚠️ 视频异常提前结束（${videoInfo.progress}%），不计入已完成节数`);
+    return;
+  }
 
   if (limitMode === 'lessons') {
     const now = Date.now();
@@ -978,19 +1261,10 @@ function onVideoEnded() {
         pushStudyLimitUI(100);
       }
     }
-  } else if (limitMode === 'node') {
-    const { reached, reason } = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
-    if (reached) {
-      handleLimitReached(reason || '已刷完目标节点');
-      stoppedByLimit = true;
-    } else {
-      pushStudyLimitUI(100);
-    }
   }
 
-  // Send per-lesson completion notification unless a limit-reached alert already fired
   if (!stoppedByLimit) {
-    notifyLessonCompleted(courseProgress.currentName || '当前课时', limitHint);
+    notifyLessonCompleted(endedLessonName || '当前课时', limitHint);
   }
 }
 
@@ -1198,6 +1472,8 @@ export async function stopCourseMonitor() {
   playRetryTimer = 0;
   clearTimeout(stuckTimer);
   stuckTimer = 0;
+  clearTimeout(endedRecheckTimer);
+  endedRecheckTimer = 0;
   stopLimitTimer();
   stopRemoteMonitor();
 
@@ -1218,6 +1494,7 @@ export async function stopCourseMonitor() {
   resumeAttempts = 0;
   postLimitStopUntil = 0;
   postLimitAutoPauseCount = 0;
+  resetStallTracker();
   latestCourseCatalog = null;
   invalidateCourseCache();
 
@@ -1254,6 +1531,7 @@ onChange('autoCourse', (enabled) => {
     lastLimitReachedSummary = null;
     postLimitStopUntil = 0;
     postLimitAutoPauseCount = 0;
+    resumeFaceAutoFromLimit();
     if (!running) {
       startCourseMonitor();
     } else {
@@ -1264,12 +1542,16 @@ onChange('autoCourse', (enabled) => {
     }
   } else {
     stopLimitTimer();
+    clearTimeout(endedRecheckTimer);
+    endedRecheckTimer = 0;
     if (!stoppingByLimit) {
       // Manual turn-off resets current run progress so next enable starts fresh
       resetLimitState();
       lastLimitReachedSummary = null;
       postLimitStopUntil = 0;
       postLimitAutoPauseCount = 0;
+      resetStallTracker();
+      resumeFaceAutoFromLimit();
       if (running) {
         clearTimeout(playRetryTimer);
         playRetryTimer = 0;
@@ -1315,7 +1597,7 @@ function onStudyLimitSettingChange() {
   const { reached } = updateLimitConfig(mode, targetVal, autoCourseEnabled);
 
   if (reached && autoCourseEnabled) {
-    const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+    const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达有效时长目标（${targetVal} 分钟）`;
     handleLimitReached(label);
     return;
   }

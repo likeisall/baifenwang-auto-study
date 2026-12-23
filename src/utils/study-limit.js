@@ -445,15 +445,9 @@ export function initOrResumeLimit(mode, limitValue, now = Date.now()) {
   if (existing && existing.active && existing.mode === mode) {
     const ageMs = now - existing.lastTickAt;
     if (ageMs >= 0 && ageMs <= STUDY_LIMIT_CONFIG.RESUME_MAX_AGE_MS) {
-      const next = { ...existing, target };
-      if (mode === 'minutes') {
-        const gapSec = ageMs / 1000;
-        // Credit normal page-reload/transition time; ignore long idle gaps
-        if (gapSec > 0 && gapSec <= STUDY_LIMIT_CONFIG.REFRESH_GAP_CAP_S) {
-          next.elapsedSeconds += gapSec;
-        }
-      }
-      next.lastTickAt = now;
+      // Do NOT credit reload/offline gap time to elapsedSeconds — only real
+      // active playback time should count toward the duration budget.
+      const next = { ...existing, target, lastTickAt: now };
       _state = next;
       writePersistedState(_state);
       debug(`StudyLimit: resumed ${mode} run (progress=${mode === 'lessons' ? next.completedLessons : Math.round(next.elapsedSeconds)}/${target})`);
@@ -478,25 +472,35 @@ export function initOrResumeLimit(mode, limitValue, now = Date.now()) {
 /**
  * Advance elapsed time for a duration-limited run.
  *
+ * When `isActivelyPlaying` is false (video paused, buffering/stalled, or
+ * blocked by face verification), `lastTickAt` still advances so the idle gap
+ * is discarded rather than credited later, while `elapsedSeconds` stays frozen.
+ *
  * @param {number} [now=Date.now()]
- * @returns {{ reached: boolean, state: StudyLimitState|null }}
+ * @param {boolean} [isActivelyPlaying=true]
+ * @returns {{ reached: boolean, state: StudyLimitState|null, credited: boolean }}
  */
-export function tickLimitTime(now = Date.now()) {
+export function tickLimitTime(now = Date.now(), isActivelyPlaying = true) {
   if (!_state || !_state.active || _state.mode !== 'minutes') {
-    return { reached: false, state: _state };
+    return { reached: false, state: _state, credited: false };
   }
 
   const rawDeltaSec = (now - _state.lastTickAt) / 1000;
   const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-  _state.elapsedSeconds += deltaSec;
   _state.lastTickAt = now;
+
+  if (!isActivelyPlaying) {
+    return { reached: false, state: _state, credited: false };
+  }
+
+  _state.elapsedSeconds += deltaSec;
 
   const reached = isReached(_state);
   if (reached || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS) {
     writePersistedState(_state);
   }
 
-  return { reached, state: _state };
+  return { reached, state: _state, credited: deltaSec > 0 };
 }
 
 /**
@@ -747,7 +751,7 @@ export function evaluateNodeLimitOnProgress(catalog, now = Date.now()) {
     dirty = true;
   }
 
-  // Stop Condition 1: target node was unfinished at start and is now completed in React state
+  // Stop Condition 1: target node was unfinished at start and is now 100% completed in React state
   if (!_state.targetAlreadyCompletedAtStart && targetNode.completed) {
     return {
       reached: true,
@@ -757,7 +761,10 @@ export function evaluateNodeLimitOnProgress(catalog, now = Date.now()) {
   }
 
   // Stop Condition 2: we were playing at/before target and platform moved strictly past target
-  if (_state.wasAtOrBeforeTarget && isCurrentStrictlyAfterTarget(catalog, targetNode)) {
+  // (only when target is genuinely completed or we were replaying an already-completed node)
+  if (_state.wasAtOrBeforeTarget
+      && (targetNode.completed || _state.targetAlreadyCompletedAtStart)
+      && isCurrentStrictlyAfterTarget(catalog, targetNode)) {
     return {
       reached: true,
       reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
@@ -776,12 +783,14 @@ export function evaluateNodeLimitOnProgress(catalog, now = Date.now()) {
 /**
  * Evaluate node-limit completion immediately when the active <video> fires `ended`.
  *
- * Fires before the platform's own auto-next handler can navigate away or before
- * React's server sync flips `studyStatus` to 3.
+ * For unfinished targets, requires Baifenwang's React state to confirm real
+ * completion (`studyStatus === 3` or `studyRate >= 98`) before stopping
+ * immediately; otherwise returns `pendingSync: true` so the caller waits for
+ * React state sync instead of falsely stopping on a cache/buffering glitch.
  *
  * @param {CourseCatalog|null} catalog
  * @param {string|null} [endedLessonKey=null]
- * @returns {{ reached: boolean, reason: string|null, state: StudyLimitState|null }}
+ * @returns {{ reached: boolean, pendingSync?: boolean, reason: string|null, state: StudyLimitState|null }}
  */
 export function evaluateNodeLimitOnVideoEnded(catalog, endedLessonKey = null) {
   if (!_state || !_state.active || _state.mode !== 'node' || !catalog) {
@@ -797,13 +806,19 @@ export function evaluateNodeLimitOnVideoEnded(catalog, endedLessonKey = null) {
     return { reached: false, reason: null, state: _state };
   }
 
+  const endedConfirmedNearComplete = endedLesson.completed || (endedLesson.studyRate || 0) >= 98;
+
   if (targetNode.type === 'lesson') {
     if (endedLesson.key === targetNode.key) {
-      return {
-        reached: true,
-        reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-        state: _state,
-      };
+      if (_state.targetAlreadyCompletedAtStart || endedConfirmedNearComplete) {
+        return {
+          reached: true,
+          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+          state: _state,
+        };
+      }
+      // Video ended but Baifenwang progress is still well below 100% — wait for sync check
+      return { reached: false, pendingSync: true, reason: null, state: _state };
     }
     return { reached: false, reason: null, state: _state };
   }
@@ -815,16 +830,19 @@ export function evaluateNodeLimitOnVideoEnded(catalog, endedLessonKey = null) {
 
   if (!_state.targetAlreadyCompletedAtStart) {
     // Normal run: if every other lesson in the chapter is already completed,
-    // finishing `endedLesson` completes the entire chapter.
+    // verify this final unfinished lesson is actually at ~100% before stopping.
     const allOthersDone = targetNode.lessons.every(
       (l) => l.key === endedLesson.key || l.completed,
     );
     if (allOthersDone) {
-      return {
-        reached: true,
-        reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-        state: _state,
-      };
+      if (endedConfirmedNearComplete) {
+        return {
+          reached: true,
+          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+          state: _state,
+        };
+      }
+      return { reached: false, pendingSync: true, reason: null, state: _state };
     }
   } else {
     // Replaying an already-completed chapter: stop after its final lesson finishes.
@@ -851,18 +869,11 @@ export function resetLimitState() {
 
 /**
  * Synchronously flush active run state before page unload.
+ * Only refreshes `lastTickAt` (does NOT credit unverified wall-clock time).
  */
 export function flushLimitStateSync() {
   if (!_state || !_state.active) return;
-  if (_state.mode === 'minutes') {
-    const now = Date.now();
-    const rawDeltaSec = (now - _state.lastTickAt) / 1000;
-    const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-    _state.elapsedSeconds += deltaSec;
-    _state.lastTickAt = now;
-  } else {
-    _state.lastTickAt = Date.now();
-  }
+  _state.lastTickAt = Date.now();
   writePersistedState(_state);
 }
 
@@ -1007,6 +1018,7 @@ function buildNodeLimitSnapshot(autoCourseEnabled, nodeContext) {
  * @param {boolean} autoCourseEnabled
  * @param {string|null} [reachedSummary=null] - Non-null right after auto-stopping on target
  * @param {Object|null} [nodeContext=null] - Context for 'node' mode
+ * @param {string|null} [timerPausedHint=null] - Non-null when duration timer is frozen due to pause/buffer/face modal
  * @returns {{
  *   mode: StudyLimitMode,
  *   active: boolean,
@@ -1024,7 +1036,12 @@ export function buildLimitSnapshot(
   autoCourseEnabled,
   reachedSummary = null,
   nodeContext = null,
+  timerPausedHint = null,
 ) {
+  // Backward-compatible: if caller passed timerPausedHint string as 6th arg
+  const resolvedNodeCtx = (nodeContext && typeof nodeContext === 'object') ? nodeContext : null;
+  const resolvedPausedHint = typeof nodeContext === 'string' ? nodeContext : timerPausedHint;
+
   if (reachedSummary) {
     return {
       mode,
@@ -1032,7 +1049,7 @@ export function buildLimitSnapshot(
       reached: true,
       pct: 100,
       label: reachedSummary,
-      detail: '已暂停视频并关闭自动刷课与验证',
+      detail: '已暂停视频并关闭自动刷课（过人脸设置已保留）',
       canReset: false,
     };
   }
@@ -1050,7 +1067,7 @@ export function buildLimitSnapshot(
   }
 
   if (mode === 'node') {
-    return buildNodeLimitSnapshot(autoCourseEnabled, nodeContext);
+    return buildNodeLimitSnapshot(autoCourseEnabled, resolvedNodeCtx);
   }
 
   const cleanLessons = normalizeLimitValue('lessons', lessonsTarget);
@@ -1080,7 +1097,7 @@ export function buildLimitSnapshot(
       reached: false,
       pct,
       label: `已刷 ${done} / ${target} 节`,
-      detail: remain > 0 ? `剩余 ${remain} 节` : '即将停止',
+      detail: remain > 0 ? `剩余 ${remain} 节（以百分网 100% 进度为准）` : '即将停止',
       canReset: done > 0,
     };
   }
@@ -1089,13 +1106,19 @@ export function buildLimitSnapshot(
   const targetSec = _state.target;
   const remainSec = Math.max(0, targetSec - elapsed);
   const pct = Math.min(100, Math.round((elapsed / Math.max(targetSec, 1)) * 100));
+  const label = resolvedPausedHint
+    ? `剩余 ${formatCountdown(remainSec)}（已暂停计时）`
+    : `剩余 ${formatCountdown(remainSec)}`;
+  const detail = resolvedPausedHint
+    ? `${resolvedPausedHint} · 已有效学习 ${formatCountdown(elapsed)}`
+    : `已有效学习 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`;
   return {
     mode,
     active: true,
     reached: false,
     pct,
-    label: `剩余 ${formatCountdown(remainSec)}`,
-    detail: `已学 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`,
+    label,
+    detail,
     canReset: elapsed >= 1,
   };
 }

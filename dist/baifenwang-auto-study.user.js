@@ -496,7 +496,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     /** Seconds of paused playback before auto-resuming */
     STUCK_THRESHOLD_S: 30,
     /** Max auto-resume attempts before giving up */
-    MAX_RESUME_ATTEMPTS: 3};
+    MAX_RESUME_ATTEMPTS: 3,
+    /** Resume attempt cooldown (ms) */
+    RESUME_COOLDOWN_MS: 5000,
+    /** Seconds without currentTime advancing while unpaused before stage-1 nudge */
+    STALL_NUDGE_THRESHOLD_S: 25,
+    /** Seconds without currentTime advancing before stage-2 stream reload */
+    STALL_RELOAD_STREAM_S: 55,
+    /** Seconds without currentTime advancing before stage-3 page reload (clears dead cache) */
+    STALL_PAGE_RELOAD_S: 105,
+    /** Max automatic page reloads within STALL_RELOAD_WINDOW_MS (anti-loop guard) */
+    STALL_MAX_PAGE_RELOADS: 3,
+    /** Time window (ms) for counting automatic stall page reloads */
+    STALL_RELOAD_WINDOW_MS: 10 * 60 * 1000,
+    /** Delay (ms) after video ended to re-check React completion status */
+    ENDED_SYNC_RECHECK_MS: 2500,
+  };
 
   // ---------------------------------------------------------------------------
   // Delay jitter — prevents bot-detection via fixed-interval timing analysis.
@@ -2096,15 +2111,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (existing && existing.active && existing.mode === mode) {
       const ageMs = now - existing.lastTickAt;
       if (ageMs >= 0 && ageMs <= STUDY_LIMIT_CONFIG.RESUME_MAX_AGE_MS) {
-        const next = { ...existing, target };
-        if (mode === 'minutes') {
-          const gapSec = ageMs / 1000;
-          // Credit normal page-reload/transition time; ignore long idle gaps
-          if (gapSec > 0 && gapSec <= STUDY_LIMIT_CONFIG.REFRESH_GAP_CAP_S) {
-            next.elapsedSeconds += gapSec;
-          }
-        }
-        next.lastTickAt = now;
+        // Do NOT credit reload/offline gap time to elapsedSeconds — only real
+        // active playback time should count toward the duration budget.
+        const next = { ...existing, target, lastTickAt: now };
         _state = next;
         writePersistedState(_state);
         debug(`StudyLimit: resumed ${mode} run (progress=${mode === 'lessons' ? next.completedLessons : Math.round(next.elapsedSeconds)}/${target})`);
@@ -2129,25 +2138,35 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   /**
    * Advance elapsed time for a duration-limited run.
    *
+   * When `isActivelyPlaying` is false (video paused, buffering/stalled, or
+   * blocked by face verification), `lastTickAt` still advances so the idle gap
+   * is discarded rather than credited later, while `elapsedSeconds` stays frozen.
+   *
    * @param {number} [now=Date.now()]
-   * @returns {{ reached: boolean, state: StudyLimitState|null }}
+   * @param {boolean} [isActivelyPlaying=true]
+   * @returns {{ reached: boolean, state: StudyLimitState|null, credited: boolean }}
    */
-  function tickLimitTime(now = Date.now()) {
+  function tickLimitTime(now = Date.now(), isActivelyPlaying = true) {
     if (!_state || !_state.active || _state.mode !== 'minutes') {
-      return { reached: false, state: _state };
+      return { reached: false, state: _state, credited: false };
     }
 
     const rawDeltaSec = (now - _state.lastTickAt) / 1000;
     const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-    _state.elapsedSeconds += deltaSec;
     _state.lastTickAt = now;
+
+    if (!isActivelyPlaying) {
+      return { reached: false, state: _state, credited: false };
+    }
+
+    _state.elapsedSeconds += deltaSec;
 
     const reached = isReached(_state);
     if (reached || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS) {
       writePersistedState(_state);
     }
 
-    return { reached, state: _state };
+    return { reached, state: _state, credited: deltaSec > 0 };
   }
 
   /**
@@ -2398,7 +2417,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       dirty = true;
     }
 
-    // Stop Condition 1: target node was unfinished at start and is now completed in React state
+    // Stop Condition 1: target node was unfinished at start and is now 100% completed in React state
     if (!_state.targetAlreadyCompletedAtStart && targetNode.completed) {
       return {
         reached: true,
@@ -2408,7 +2427,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     // Stop Condition 2: we were playing at/before target and platform moved strictly past target
-    if (_state.wasAtOrBeforeTarget && isCurrentStrictlyAfterTarget(catalog, targetNode)) {
+    // (only when target is genuinely completed or we were replaying an already-completed node)
+    if (_state.wasAtOrBeforeTarget
+        && (targetNode.completed || _state.targetAlreadyCompletedAtStart)
+        && isCurrentStrictlyAfterTarget(catalog, targetNode)) {
       return {
         reached: true,
         reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
@@ -2427,12 +2449,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   /**
    * Evaluate node-limit completion immediately when the active <video> fires `ended`.
    *
-   * Fires before the platform's own auto-next handler can navigate away or before
-   * React's server sync flips `studyStatus` to 3.
+   * For unfinished targets, requires Baifenwang's React state to confirm real
+   * completion (`studyStatus === 3` or `studyRate >= 98`) before stopping
+   * immediately; otherwise returns `pendingSync: true` so the caller waits for
+   * React state sync instead of falsely stopping on a cache/buffering glitch.
    *
    * @param {CourseCatalog|null} catalog
    * @param {string|null} [endedLessonKey=null]
-   * @returns {{ reached: boolean, reason: string|null, state: StudyLimitState|null }}
+   * @returns {{ reached: boolean, pendingSync?: boolean, reason: string|null, state: StudyLimitState|null }}
    */
   function evaluateNodeLimitOnVideoEnded(catalog, endedLessonKey = null) {
     if (!_state || !_state.active || _state.mode !== 'node' || !catalog) {
@@ -2448,13 +2472,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       return { reached: false, reason: null, state: _state };
     }
 
+    const endedConfirmedNearComplete = endedLesson.completed || (endedLesson.studyRate || 0) >= 98;
+
     if (targetNode.type === 'lesson') {
       if (endedLesson.key === targetNode.key) {
-        return {
-          reached: true,
-          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-          state: _state,
-        };
+        if (_state.targetAlreadyCompletedAtStart || endedConfirmedNearComplete) {
+          return {
+            reached: true,
+            reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+            state: _state,
+          };
+        }
+        // Video ended but Baifenwang progress is still well below 100% — wait for sync check
+        return { reached: false, pendingSync: true, reason: null, state: _state };
       }
       return { reached: false, reason: null, state: _state };
     }
@@ -2466,16 +2496,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     if (!_state.targetAlreadyCompletedAtStart) {
       // Normal run: if every other lesson in the chapter is already completed,
-      // finishing `endedLesson` completes the entire chapter.
+      // verify this final unfinished lesson is actually at ~100% before stopping.
       const allOthersDone = targetNode.lessons.every(
         (l) => l.key === endedLesson.key || l.completed,
       );
       if (allOthersDone) {
-        return {
-          reached: true,
-          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-          state: _state,
-        };
+        if (endedConfirmedNearComplete) {
+          return {
+            reached: true,
+            reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+            state: _state,
+          };
+        }
+        return { reached: false, pendingSync: true, reason: null, state: _state };
       }
     } else {
       // Replaying an already-completed chapter: stop after its final lesson finishes.
@@ -2502,18 +2535,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   /**
    * Synchronously flush active run state before page unload.
+   * Only refreshes `lastTickAt` (does NOT credit unverified wall-clock time).
    */
   function flushLimitStateSync() {
     if (!_state || !_state.active) return;
-    if (_state.mode === 'minutes') {
-      const now = Date.now();
-      const rawDeltaSec = (now - _state.lastTickAt) / 1000;
-      const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-      _state.elapsedSeconds += deltaSec;
-      _state.lastTickAt = now;
-    } else {
-      _state.lastTickAt = Date.now();
-    }
+    _state.lastTickAt = Date.now();
     writePersistedState(_state);
   }
 
@@ -2650,6 +2676,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {boolean} autoCourseEnabled
    * @param {string|null} [reachedSummary=null] - Non-null right after auto-stopping on target
    * @param {Object|null} [nodeContext=null] - Context for 'node' mode
+   * @param {string|null} [timerPausedHint=null] - Non-null when duration timer is frozen due to pause/buffer/face modal
    * @returns {{
    *   mode: StudyLimitMode,
    *   active: boolean,
@@ -2667,7 +2694,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     autoCourseEnabled,
     reachedSummary = null,
     nodeContext = null,
+    timerPausedHint = null,
   ) {
+    // Backward-compatible: if caller passed timerPausedHint string as 6th arg
+    const resolvedNodeCtx = (nodeContext && typeof nodeContext === 'object') ? nodeContext : null;
+    const resolvedPausedHint = typeof nodeContext === 'string' ? nodeContext : timerPausedHint;
+
     if (reachedSummary) {
       return {
         mode,
@@ -2675,7 +2707,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         reached: true,
         pct: 100,
         label: reachedSummary,
-        detail: '已暂停视频并关闭自动刷课与验证',
+        detail: '已暂停视频并关闭自动刷课（过人脸设置已保留）',
         canReset: false,
       };
     }
@@ -2693,7 +2725,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     if (mode === 'node') {
-      return buildNodeLimitSnapshot(autoCourseEnabled, nodeContext);
+      return buildNodeLimitSnapshot(autoCourseEnabled, resolvedNodeCtx);
     }
 
     const cleanLessons = normalizeLimitValue('lessons', lessonsTarget);
@@ -2723,7 +2755,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         reached: false,
         pct,
         label: `已刷 ${done} / ${target} 节`,
-        detail: remain > 0 ? `剩余 ${remain} 节` : '即将停止',
+        detail: remain > 0 ? `剩余 ${remain} 节（以百分网 100% 进度为准）` : '即将停止',
         canReset: done > 0,
       };
     }
@@ -2732,13 +2764,19 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const targetSec = _state.target;
     const remainSec = Math.max(0, targetSec - elapsed);
     const pct = Math.min(100, Math.round((elapsed / Math.max(targetSec, 1)) * 100));
+    const label = resolvedPausedHint
+      ? `剩余 ${formatCountdown(remainSec)}（已暂停计时）`
+      : `剩余 ${formatCountdown(remainSec)}`;
+    const detail = resolvedPausedHint
+      ? `${resolvedPausedHint} · 已有效学习 ${formatCountdown(elapsed)}`
+      : `已有效学习 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`;
     return {
       mode,
       active: true,
       reached: false,
       pct,
-      label: `剩余 ${formatCountdown(remainSec)}`,
-      detail: `已学 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`,
+      label,
+      detail,
       canReset: elapsed >= 1,
     };
   }
@@ -9249,7 +9287,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       level: 'info',
       title: `✅ 已完成一节课 — ${getRemoteDeviceName()}`,
       body: buildProgressSummaryLines([
-        `刚完成：${lessonName}` ,
+        lessonName ? `刚完成：${lessonName}` : '',
         limitText ? `限额进度：${limitText}` : '',
       ]),
       data: { lessonName },
@@ -16001,6 +16039,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   let retryBackoffTimer = null;
   let debounceTimer = null;
   let compareRetries = 0;
+  /** In-memory suspension while stopped by study limit (preserves faceAutoClick setting) */
+  let limitSuspended = false;
 
   /**
    * Consecutive compare-fail counter for the retake→compare loop.
@@ -16680,8 +16720,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {boolean} Whether the modal was detected
    */
   function checkAndStartSequence() {
-    // Check settings — skip if auto-click is disabled
-    if (!isFaceAutoActive()) {
+    // Check settings — skip if auto-click is disabled or temporarily suspended by study limit
+    if (!isFaceAutoActive() || limitSuspended) {
       debug('Auto-processor: face auto not active, skipping');
       return false;
     }
@@ -16814,6 +16854,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       appendLog('手动重试已忽略 — 过人脸已关闭');
       return;
     }
+
+    resumeFaceAutoFromLimit();
 
     info('Manual retry received — scanning for face UI elements');
     appendLog('已触发手动重试');
@@ -16970,12 +17012,51 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     debug('Auto-processor: sequence reset for camera toggle');
   }
 
+  /**
+   * Check whether a face verification modal is currently visible on the page.
+   * Used by course-processor to avoid misclassifying verification waits as
+   * video buffering stalls or counting idle time toward study duration limits.
+   * @returns {boolean}
+   */
+  function isFaceModalVisible() {
+    const modal = document.querySelector(FACE_UI_SELECTORS.MODAL);
+    if (!modal) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(modal) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Temporarily suspend face auto-click in memory when a study limit is reached.
+   * Unlike `setSetting('faceAutoClick', false)`, this keeps the user's persisted
+   * checkbox checked so it automatically resumes on the next study run.
+   */
+  function suspendFaceAutoForLimit() {
+    limitSuspended = true;
+    if (observerUnsubscribe$1) {
+      stopAutoProcessor();
+    }
+    debug('Auto-processor: suspended in memory (study limit reached)');
+  }
+
+  /**
+   * Lift the temporary study-limit suspension and sync with persisted settings.
+   */
+  function resumeFaceAutoFromLimit() {
+    if (!limitSuspended) return;
+    limitSuspended = false;
+    syncProcessorFromSettings();
+    debug('Auto-processor: resumed from study-limit suspension');
+  }
+
   // ---------------------------------------------------------------------------
   // Settings listener
   // ---------------------------------------------------------------------------
 
   function syncProcessorFromSettings() {
-    const shouldRun = isFaceAutoActive();
+    const shouldRun = isFaceAutoActive() && !limitSuspended;
     if (shouldRun && !observerUnsubscribe$1) {
       startAutoProcessor();
     } else if (!shouldRun && observerUnsubscribe$1) {
@@ -16983,7 +17064,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
   }
 
-  onChange('faceAutoClick', () => syncProcessorFromSettings());
+  onChange('faceAutoClick', () => {
+    limitSuspended = false;
+    syncProcessorFromSettings();
+  });
 
   // When autoCompare is toggled ON while paused at photo_taken, resume the flow
   onChange('autoCompare', (val) => {
@@ -17874,7 +17958,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   /** @type {boolean} Guard to avoid overwriting limit-reached status in onChange */
   let stoppingByLimit = false;
 
-  /** @type {number} Timestamp of last lesson counted via onVideoEnded (dedup window) */
+  /** @type {number} Timestamp of last lesson counted via onVideoEnded fallback (when React unavailable) */
   let lastEndedCountAt = 0;
 
   /** @type {number|null} Last observed React completedLessons for currentCourseId */
@@ -17891,6 +17975,183 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   /** Count of suppressed auto-next play() events in the current post-stop window */
   let postLimitAutoPauseCount = 0;
+
+  /** Delayed re-check timer after video ended to verify Baifenwang server/React reached 100% */
+  let endedRecheckTimer = 0;
+
+  /** Effective playback & buffer-stall tracker */
+  let lastObservedPlayTime = -1;
+  let lastPlayTimeAdvancedAt = 0;
+  let stallRecoveryStage = 0; // 0 = healthy, 1 = nudged, 2 = reloaded stream, 3 = page reload attempted
+  let stallReloadLimitLogged = false;
+
+  const STALL_RELOAD_STORAGE_KEY = 'bfw_stall_reloads';
+
+  function resetStallTracker() {
+    lastObservedPlayTime = -1;
+    lastPlayTimeAdvancedAt = 0;
+    stallRecoveryStage = 0;
+    stallReloadLimitLogged = false;
+  }
+
+  /**
+   * Determine whether the video is genuinely advancing playback right now.
+   * Returns a human-readable `pausedReason` when duration timing should be frozen.
+   *
+   * @param {number} [now=Date.now()]
+   * @returns {{ active: boolean, pausedReason: string|null }}
+   */
+  function getActivePlaybackState(now = Date.now()) {
+    if (isFaceModalVisible()) {
+      return { active: false, pausedReason: '人脸验证中，计时已暂停' };
+    }
+    if (!videoEl || !document.contains(videoEl)) {
+      return { active: false, pausedReason: '等待视频加载，计时已暂停' };
+    }
+    if (videoEl.ended) {
+      return { active: false, pausedReason: '等待切课/同步进度，计时已暂停' };
+    }
+    if (videoEl.paused) {
+      return { active: false, pausedReason: '视频已暂停，计时已暂停' };
+    }
+    if (videoEl.readyState < 2) {
+      return { active: false, pausedReason: '视频缓冲中，计时已暂停' };
+    }
+    if (lastPlayTimeAdvancedAt === 0 || (now - lastPlayTimeAdvancedAt) > 5000) {
+      return { active: false, pausedReason: '缓冲卡顿中，计时已暂停' };
+    }
+    return { active: true, pausedReason: null };
+  }
+
+  /**
+   * Check whether an automatic page reload is allowed within the rate-limit window.
+   * Prevents infinite reload loops if the network or site is down.
+   * @param {number} [now=Date.now()]
+   * @returns {boolean}
+   */
+  function consumeStallPageReloadBudget(now = Date.now()) {
+    try {
+      const raw = sessionStorage.getItem(STALL_RELOAD_STORAGE_KEY);
+      const prev = raw ? JSON.parse(raw) : [];
+      const recent = Array.isArray(prev)
+        ? prev.filter((ts) => typeof ts === 'number' && (now - ts) < COURSE_CONFIG.STALL_RELOAD_WINDOW_MS)
+        : [];
+      if (recent.length >= COURSE_CONFIG.STALL_MAX_PAGE_RELOADS) {
+        return false;
+      }
+      recent.push(now);
+      sessionStorage.setItem(STALL_RELOAD_STORAGE_KEY, JSON.stringify(recent));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Observe video `currentTime` and perform tiered recovery when the player is
+   * unpaused (`paused === false`) yet frozen on browser cache / HLS buffering.
+   *
+   * Stage 1 (25s): micro-seek nudge + play()
+   * Stage 2 (55s): reload <video> stream & restore position + play()
+   * Stage 3 (105s): rate-limited page reload to clear dead player cache
+   *
+   * @param {{ currentTime: number, duration: number, paused: boolean, ended: boolean }} videoInfo
+   * @param {number} [now=Date.now()]
+   */
+  function checkBufferStallAndRecover(videoInfo, now = Date.now()) {
+    if (!videoEl || !document.contains(videoEl) || videoInfo.duration <= 0 || videoInfo.ended) {
+      resetStallTracker();
+      return;
+    }
+
+    // Face verification modal or intentional pause is not a buffer stall
+    if (isFaceModalVisible() || videoInfo.paused) {
+      lastObservedPlayTime = videoInfo.currentTime;
+      lastPlayTimeAdvancedAt = 0;
+      stallRecoveryStage = 0;
+      return;
+    }
+
+    // Video is genuinely advancing — mark healthy
+    if (lastObservedPlayTime < 0) {
+      lastObservedPlayTime = videoInfo.currentTime;
+      lastPlayTimeAdvancedAt = now;
+      stallRecoveryStage = 0;
+      return;
+    }
+
+    if (Math.abs(videoInfo.currentTime - lastObservedPlayTime) >= 0.25) {
+      lastObservedPlayTime = videoInfo.currentTime;
+      lastPlayTimeAdvancedAt = now;
+      stallRecoveryStage = 0;
+      stallReloadLimitLogged = false;
+      return;
+    }
+
+    if (lastPlayTimeAdvancedAt === 0) {
+      lastPlayTimeAdvancedAt = now;
+      return;
+    }
+
+    // Only perform active recovery when autoCourse is ON
+    if (!running || !getSetting('autoCourse', false)) return;
+
+    const stalledSec = (now - lastPlayTimeAdvancedAt) / 1000;
+
+    if (stalledSec >= COURSE_CONFIG.STALL_PAGE_RELOAD_S && stallRecoveryStage < 3) {
+      stallRecoveryStage = 3;
+      if (consumeStallPageReloadBudget(now)) {
+        warn(`Course: video buffer frozen for ${Math.round(stalledSec)}s — reloading page to clear cache`);
+        appendLog(`视频缓存卡死 ${Math.round(stalledSec)} 秒无进度，正在自动刷新页面恢复`);
+        try { flushLimitStateSync(); } catch { /* noop */ }
+        window.location.reload();
+      } else if (!stallReloadLimitLogged) {
+        stallReloadLimitLogged = true;
+        const msg = `视频持续卡死且自动刷新已达上限（10分钟内 ${COURSE_CONFIG.STALL_MAX_PAGE_RELOADS} 次），请检查网络或手动刷新`;
+        warn('Course: stall auto-reload rate limit reached — manual intervention needed');
+        appendLog(msg);
+        notifyVideoStuck(msg);
+      }
+      return;
+    }
+
+    if (stalledSec >= COURSE_CONFIG.STALL_RELOAD_STREAM_S && stallRecoveryStage < 2) {
+      stallRecoveryStage = 2;
+      warn(`Course: video buffer frozen for ${Math.round(stalledSec)}s — reloading video stream`);
+      appendLog(`视频缓冲卡顿 ${Math.round(stalledSec)} 秒无进度，正在重新加载视频流`);
+      try {
+        const resumeAt = videoEl.currentTime;
+        videoEl.load();
+        if (Number.isFinite(resumeAt) && resumeAt > 0) {
+          videoEl.currentTime = Math.max(0, resumeAt - 1);
+        }
+        Promise.resolve(videoEl.play()).catch((e) => {
+          warn('Course: stall stream-reload play() rejected:', e);
+          tryClickPlay();
+        });
+      } catch (e) {
+        warn('Course: stall stream-reload failed:', e);
+        tryClickPlay();
+      }
+      return;
+    }
+
+    if (stalledSec >= COURSE_CONFIG.STALL_NUDGE_THRESHOLD_S && stallRecoveryStage < 1) {
+      stallRecoveryStage = 1;
+      warn(`Course: video buffer stalled for ${Math.round(stalledSec)}s — nudging playback`);
+      appendLog(`检测到缓冲卡住 ${Math.round(stalledSec)} 秒（计时已暂停），尝试恢复播放`);
+      try {
+        if (videoEl.currentTime > 0.5) {
+          videoEl.currentTime = Math.max(0, videoEl.currentTime - 0.5);
+        }
+        Promise.resolve(videoEl.play()).catch((e) => {
+          warn('Course: stall nudge play() rejected:', e);
+        });
+      } catch (e) {
+        warn('Course: stall nudge failed:', e);
+      }
+    }
+  }
 
   function getConfiguredLimitTarget(mode) {
     return mode === 'lessons'
@@ -17921,13 +18182,16 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     return latestCourseCatalog;
   }
 
-  function pushStudyLimitUI(videoProgress = null) {
+  function pushStudyLimitUI(videoProgress = null, timerPausedHint = null) {
     const mode = getSetting('studyLimitMode', 'none');
     const lessonsTarget = getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS);
     const minutesTarget = getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES);
     const autoCourseEnabled = getSetting('autoCourse', false);
     const nodeCfg = getConfiguredNodeLimit();
     const vidPct = videoProgress !== null ? videoProgress : getVideoInfo().progress;
+    const hint = (mode === 'minutes' && autoCourseEnabled)
+      ? (timerPausedHint !== null ? timerPausedHint : getActivePlaybackState().pausedReason)
+      : null;
     const snapshot = buildLimitSnapshot(
       mode,
       lessonsTarget,
@@ -17939,6 +18203,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         catalog: latestCourseCatalog,
         videoProgress: vidPct,
       },
+      hint,
     );
     updateStudyLimitUI(snapshot);
     updateMonitorSnapshot({ limitSnapshot: snapshot });
@@ -17961,18 +18226,21 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         stopLimitTimer();
         return;
       }
-      const { reached } = tickLimitTime();
+      const { active, pausedReason } = getActivePlaybackState();
+      const { reached } = tickLimitTime(Date.now(), active);
       if (reached) {
         const targetMin = getConfiguredLimitTarget('minutes');
-        handleLimitReached(`已达时长目标（${targetMin} 分钟）`);
+        handleLimitReached(`已达有效时长目标（${targetMin} 分钟）`);
       } else {
-        pushStudyLimitUI();
+        pushStudyLimitUI(null, pausedReason);
       }
     }, 1000);
   }
 
   /**
-   * Pause video and turn off autoCourse + faceAutoClick when the study limit is met.
+   * Pause video and stop autoCourse when the study limit is met.
+   * Face auto-click is suspended in memory ONLY (the user's `faceAutoClick`
+   * setting stays checked and automatically resumes on the next study run).
    * @param {string} reasonText
    */
   function handleLimitReached(reasonText) {
@@ -17984,6 +18252,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     playRetryTimer = 0;
     clearTimeout(stuckTimer);
     stuckTimer = 0;
+    clearTimeout(endedRecheckTimer);
+    endedRecheckTimer = 0;
     resumeAttempts = 0;
 
     // Suppress platform's immediate auto-next playback right after hitting the limit
@@ -17999,18 +18269,20 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     }
 
+    // Suspend face auto-click in memory without unchecking the user's setting
+    suspendFaceAutoForLimit();
+
     resetLimitState();
     lastLimitReachedSummary = reasonText;
 
     try {
       setSetting('autoCourse', false);
-      setSetting('faceAutoClick', false);
     } finally {
       stoppingByLimit = false;
     }
 
     info(`Course: study limit reached — ${reasonText}`);
-    appendLog(`🎯 ${reasonText}，已暂停视频并关闭自动刷课与人脸验证`);
+    appendLog(`🎯 ${reasonText}，已暂停视频并停止自动刷课（过人脸设置已保留）`);
     setStatus(false, `已达目标 — ${reasonText}`);
     pushStudyLimitUI();
     notifyLimitReached(reasonText);
@@ -18024,6 +18296,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     lastLimitReachedSummary = null;
     postLimitStopUntil = 0;
     postLimitAutoPauseCount = 0;
+    resumeFaceAutoFromLimit();
 
     if (mode === 'none') {
       stopLimitTimer();
@@ -18060,7 +18333,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const { resumed, reached } = initOrResumeLimit(mode, targetVal);
 
     if (reached) {
-      const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+      const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达有效时长目标（${targetVal} 分钟）`;
       handleLimitReached(label);
       return;
     }
@@ -18071,8 +18344,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         : `刷课限额已启动：目标 ${targetVal} 节课`);
     } else {
       appendLog(resumed
-        ? `刷课限额已续计：目标 ${targetVal} 分钟`
-        : `刷课限额已启动：目标 ${targetVal} 分钟`);
+        ? `刷课限额已续计：目标 ${targetVal} 分钟（仅计有效播放）`
+        : `刷课限额已启动：目标 ${targetVal} 分钟（仅计有效播放）`);
     }
 
     startLimitTimerIfNeeded();
@@ -18549,6 +18822,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const courseProgress = parseCourseProgress();
     const videoInfo = getVideoInfo();
 
+    // Track effective playback & auto-recover from cache/buffer freezes
+    checkBufferStallAndRecover(videoInfo);
+
     // Detect course transition (SPA navigation to a new course).
     // When the platform auto-navigates to the next course after face
     // verification, reset the no-repeat exclusion so images used in the
@@ -18557,6 +18833,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (currentCourseId && courseProgress.courseId && currentCourseId !== courseProgress.courseId) {
       debug(`Course: transition detected "${currentCourseId}" → "${courseProgress.courseId}" — resetting no-repeat state`);
       resetNoRepeatState();
+      resetStallTracker();
       currentCourseId = courseProgress.courseId;
       lastReactCompletedLessons = courseProgress.totalLessons > 0 ? courseProgress.completedLessons : null;
       courseTransitioned = true;
@@ -18591,24 +18868,29 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     }
 
-    // Fallback lesson counter for study limit when platform advances without firing video `ended`
+    // Primary lesson counter for study limit: trust Baifenwang's real React
+    // `studyStatus === 3` (100% completed) count rather than raw <video> `ended`
+    // events, which can fire prematurely when browser cache/buffering glitches.
     if (courseProgress.totalLessons > 0) {
       if (lastReactCompletedLessons !== null
           && courseProgress.completedLessons > lastReactCompletedLessons
           && getSetting('autoCourse', false)
-          && getSetting('studyLimitMode', 'none') === 'lessons'
-          && Date.now() - lastEndedCountAt > 5000) {
+          && getSetting('studyLimitMode', 'none') === 'lessons') {
         const delta = courseProgress.completedLessons - lastReactCompletedLessons;
-        const { reached } = recordCompletedLessons(delta);
+        const { reached, state } = recordCompletedLessons(delta);
+        lastReactCompletedLessons = courseProgress.completedLessons;
         if (reached) {
           const targetLessons = getConfiguredLimitTarget('lessons');
-          lastReactCompletedLessons = courseProgress.completedLessons;
           handleLimitReached(`已达节数目标（${targetLessons} 节）`);
           return;
         }
+        if (state) {
+          appendLog(`刷课限额进度：已真实完成 ${state.completedLessons}/${state.target} 节`);
+        }
         pushStudyLimitUI(videoInfo.progress);
+      } else {
+        lastReactCompletedLessons = courseProgress.completedLessons;
       }
-      lastReactCompletedLessons = courseProgress.completedLessons;
     }
 
     // Evaluate target-node stop condition on React state / chapter progression updates
@@ -18669,6 +18951,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     resumeAttempts = 0;
+    if (videoEl) {
+      lastObservedPlayTime = videoEl.currentTime || 0;
+      lastPlayTimeAdvancedAt = Date.now();
+      stallRecoveryStage = 0;
+    }
     scheduleStuckCheck();
     pushProgress();
   }
@@ -18676,17 +18963,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   function onVideoPause() {
     if (!running) return;
     scheduleStuckCheck();
+    if (getSetting('studyLimitMode', 'none') === 'minutes') {
+      pushStudyLimitUI(null, '视频已暂停，计时已暂停');
+    }
   }
 
   function onVideoEnded() {
     clearTimeout(stuckTimer);
+    clearTimeout(endedRecheckTimer);
+    endedRecheckTimer = 0;
+
+    const videoInfo = getVideoInfo();
     const courseProgress = parseCourseProgress();
     // Capture catalog + ended lesson BEFORE invalidating cache or letting platform navigate
     const catalogBeforeNav = refreshCourseCatalog(courseProgress.courseId);
     const endedLessonKey = catalogBeforeNav?.currentLesson?.key || null;
+    const endedLessonName = courseProgress.currentName || '';
+    const prevCompleted = courseProgress.completedLessons;
 
-    appendLog(`视频播放完成 (${courseProgress.currentName || '当前课程'})`);
-    info(`Course: video ended — ${courseProgress.currentName}`);
+    appendLog(`视频播放完成 (${endedLessonName || '当前课程'})`);
+    info(`Course: video ended — ${endedLessonName}`);
 
     updateCourseProgress({
       ...courseProgress,
@@ -18699,21 +18995,86 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       courseId: courseProgress.courseId,
       courseName: courseProgress.courseName,
       currentChapter: courseProgress.currentChapter,
-      currentLesson: courseProgress.currentName,
+      currentLesson: endedLessonName,
       completedLessons: courseProgress.completedLessons,
       totalLessons: courseProgress.totalLessons,
       videoProgress: 100,
       videoPaused: false,
     });
 
-    // Re-invalidate cache — platform may navigate to next lesson
+    // Re-invalidate cache — platform may update React studyStatus or navigate to next lesson
     invalidateCourseCache();
 
-    // Check study limit on video end
     if (!running || !getSetting('autoCourse', false)) return;
+
     const limitMode = getSetting('studyLimitMode', 'none');
+
+    // Node mode immediate stop check (only fires right away if target is confirmed >=98% / studyStatus=3
+    // or if replaying an already-completed target; otherwise waits for the sync recheck below).
+    if (limitMode === 'node') {
+      const nodeEval = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
+      if (nodeEval.reached) {
+        handleLimitReached(nodeEval.reason || '已刷完目标节点');
+        return;
+      }
+      if (nodeEval.pendingSync) {
+        appendLog(`目标节点视频已播完，等待百分网同步 100% 进度后再确认停止…`);
+      }
+      pushStudyLimitUI(100);
+    }
+
+    // When React course tree is available, verify real 100% completion (studyStatus === 3)
+    // after a short sync delay instead of blindly trusting <video> `ended`.
+    if (courseProgress.totalLessons > 0) {
+      endedRecheckTimer = setTimeout(() => {
+        endedRecheckTimer = 0;
+        if (!running || !getSetting('autoCourse', false)) return;
+
+        invalidateCourseCache();
+        const fresh = parseCourseProgress();
+        // Let pushProgress() process any real completedLessons / node completion first
+        pushProgress();
+
+        // If autoCourse was stopped by reaching the real target, we're done
+        if (!getSetting('autoCourse', false)) return;
+
+        // Still on the exact same lesson AND total completed count didn't increase
+        // AND React shows currentPct < 100 -> server didn't record 100% (cache/network drop)!
+        if (endedLessonName
+            && fresh.currentName === endedLessonName
+            && fresh.completedLessons <= prevCompleted
+            && fresh.currentPct < 100
+            && videoEl && videoEl.ended) {
+          warn(`Course: "${endedLessonName}" ended but platform progress is ${fresh.currentPct}% (<100%), replaying to complete`);
+          appendLog(`⚠️ 视频已播完但百分网进度仅 ${fresh.currentPct}%（未达 100%），不计入完成，正在重播补全`);
+          try {
+            videoEl.currentTime = 0;
+            Promise.resolve(videoEl.play()).catch((e) => {
+              warn('Course: incomplete-lesson replay play() rejected:', e);
+              tryClickPlay();
+            });
+          } catch (e) {
+            warn('Course: incomplete-lesson replay failed:', e);
+          }
+          return;
+        }
+
+        // Lesson genuinely completed or platform moved on — notify remote monitor
+        notifyLessonCompleted(endedLessonName || '当前课时');
+      }, COURSE_CONFIG.ENDED_SYNC_RECHECK_MS);
+      return;
+    }
+
+    // Fallback ONLY when React course data is completely unavailable:
+    // require actual playback to have reached >=95% of duration before counting.
     let stoppedByLimit = false;
     let limitHint = '';
+    const reachedEnd = videoInfo.duration > 0 && videoInfo.currentTime >= videoInfo.duration * 0.95;
+    if (!reachedEnd) {
+      warn(`Course: video ended prematurely (${videoInfo.progress}%), not counting towards lesson limit`);
+      appendLog(`⚠️ 视频异常提前结束（${videoInfo.progress}%），不计入已完成节数`);
+      return;
+    }
 
     if (limitMode === 'lessons') {
       const now = Date.now();
@@ -18730,19 +19091,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           pushStudyLimitUI(100);
         }
       }
-    } else if (limitMode === 'node') {
-      const { reached, reason } = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
-      if (reached) {
-        handleLimitReached(reason || '已刷完目标节点');
-        stoppedByLimit = true;
-      } else {
-        pushStudyLimitUI(100);
-      }
     }
 
-    // Send per-lesson completion notification unless a limit-reached alert already fired
     if (!stoppedByLimit) {
-      notifyLessonCompleted(courseProgress.currentName || '当前课时', limitHint);
+      notifyLessonCompleted(endedLessonName || '当前课时', limitHint);
     }
   }
 
@@ -18944,6 +19296,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       lastLimitReachedSummary = null;
       postLimitStopUntil = 0;
       postLimitAutoPauseCount = 0;
+      resumeFaceAutoFromLimit();
       if (!running) {
         startCourseMonitor();
       } else {
@@ -18954,12 +19307,16 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     } else {
       stopLimitTimer();
+      clearTimeout(endedRecheckTimer);
+      endedRecheckTimer = 0;
       if (!stoppingByLimit) {
         // Manual turn-off resets current run progress so next enable starts fresh
         resetLimitState();
         lastLimitReachedSummary = null;
         postLimitStopUntil = 0;
         postLimitAutoPauseCount = 0;
+        resetStallTracker();
+        resumeFaceAutoFromLimit();
         if (running) {
           clearTimeout(playRetryTimer);
           playRetryTimer = 0;
@@ -19005,7 +19362,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const { reached } = updateLimitConfig(mode, targetVal, autoCourseEnabled);
 
     if (reached && autoCourseEnabled) {
-      const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达时长目标（${targetVal} 分钟）`;
+      const label = mode === 'lessons' ? `已达节数目标（${targetVal} 节）` : `已达有效时长目标（${targetVal} 分钟）`;
       handleLimitReached(label);
       return;
     }
