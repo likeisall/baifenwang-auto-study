@@ -154,6 +154,7 @@ export async function buildBackupBlob(sections, onProgress) {
       studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
       disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
       remoteMonitorEnabled: getSetting('remoteMonitorEnabled', false),
+      remoteMode: getSetting('remoteMode', 'direct'),
       remoteEndpoint: getSetting('remoteEndpoint', ''),
       remoteToken: getSetting('remoteToken', ''),
       remoteDeviceName: getSetting('remoteDeviceName', ''),
@@ -518,6 +519,10 @@ export async function executeImport(zip, sections, strategies, onProgress) {
       if (typeof data.studyLimitMinutes === 'number' && Number.isFinite(data.studyLimitMinutes)) {
         const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
         setSetting('studyLimitMinutes', clamped);
+        count++;
+      }
+      if (typeof data.remoteMode === 'string' && ['direct', 'worker'].includes(data.remoteMode)) {
+        setSetting('remoteMode', data.remoteMode);
         count++;
       }
       if (typeof data.remoteNotifyChannel === 'string'

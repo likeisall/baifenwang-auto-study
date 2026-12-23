@@ -8,7 +8,8 @@ import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG, REMOTE_
 import { getSetting, setSetting, onChange } from '../settings.js';
 import { normalizeLimitValue, formatTargetNodeLabel } from '../utils/study-limit.js';
 import {
-  sendTestNotification,
+  getEffectiveRemoteMode,
+  getEffectiveWorkerEndpoint,
   getRemoteDashboardUrl,
   onRemoteStatusChange,
 } from '../utils/remote-monitor.js';
@@ -26,6 +27,7 @@ import {
   flushPendingNodeSelectRefresh,
 } from './builder.js';
 import { openFacePreview } from './face-preview.js';
+import { openRemoteMonitorModal, REMOTE_CHANNEL_META } from './remote-monitor-modal.js';
 
 // ---------------------------------------------------------------------------
 // Edge-drawer behaviour — hover to reveal, pin to lock
@@ -86,8 +88,8 @@ export function bindDrawer(panel) {
 
   document.addEventListener('click', (e) => {
     if (!panel.classList.contains('open') || panel.classList.contains('pinned')) return;
-    // Don't close on clicks inside the panel or the crop editor modal
-    if (panel.contains(e.target) || e.target.closest('.bfw-ce-overlay, .bfw-thumb-stats-popup')) return;
+    // Don't close on clicks inside the panel or any modal overlay
+    if (panel.contains(e.target) || e.target.closest('.bfw-ce-overlay, .bfw-fp-overlay, .bfw-ie-overlay, .bfw-rm-overlay, .bfw-thumb-stats-popup')) return;
     panel.classList.remove('open');
   }, true);
 
@@ -95,9 +97,9 @@ export function bindDrawer(panel) {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && panel.classList.contains('open') && !panel.classList.contains('pinned')) {
-      // Don't close panel when a stats popup, crop editor, or face preview is open —
+      // Don't close panel when a popup or modal is open —
       // let their own Escape handlers dismiss them first.
-      if (document.querySelector('.bfw-thumb-stats-popup') || document.querySelector('.bfw-ce-overlay') || document.querySelector('.bfw-fp-overlay')) return;
+      if (document.querySelector('.bfw-thumb-stats-popup, .bfw-ce-overlay, .bfw-fp-overlay, .bfw-ie-overlay, .bfw-rm-overlay')) return;
       panel.classList.remove('open');
     }
   });
@@ -378,237 +380,89 @@ function bindStudyLimit(panel) {
   renderLimitControls();
 }
 
-const REMOTE_CHANNEL_UI = {
-  bark: {
-    urlLabel: 'Bark 推送地址',
-    urlPlaceholder: 'https://api.day.app/你的DeviceKey',
-  },
-  telegram: {
-    urlLabel: 'Telegram Bot Token（或反代地址）',
-    urlPlaceholder: '123456:ABC-DEF...',
-    extraLabel: 'Telegram Chat ID',
-    extraPlaceholder: '接收消息的 Chat ID',
-  },
-  feishu: {
-    urlLabel: '飞书 Webhook 地址',
-    urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
-    extraLabel: '签名校验 Secret（可选）',
-    extraPlaceholder: '未开启签名校验可留空',
-  },
-  dingtalk: {
-    urlLabel: '钉钉 Webhook 地址',
-    urlPlaceholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
-    extraLabel: '加签 Secret（可选）',
-    extraPlaceholder: 'SEC...（未开启加签可留空）',
-  },
-  wecom: {
-    urlLabel: '企业微信 Webhook 地址',
-    urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
-  },
-  serverchan: {
-    urlLabel: 'Server酱 SendKey（或完整 URL）',
-    urlPlaceholder: 'SCT...',
-  },
-  webhook: {
-    urlLabel: '自定义 Webhook URL（JSON POST）',
-    urlPlaceholder: 'https://example.com/webhook',
-  },
-};
+/**
+ * Build a concise human-readable summary for the compact remote monitor card.
+ * @returns {string}
+ */
+function buildRemoteSummaryText() {
+  const mode = getEffectiveRemoteMode();
+  const endpoint = getEffectiveWorkerEndpoint();
+  const ch = getSetting('remoteNotifyChannel', 'none');
+  const notifyUrl = String(getSetting('remoteNotifyUrl', '') || '').trim();
+  const meta = REMOTE_CHANNEL_META[ch] || REMOTE_CHANNEL_META.none;
+  const reportMin = Number(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN)) || 0;
+
+  const hasWorker = Boolean(endpoint);
+  const hasChannel = ch !== 'none' && Boolean(notifyUrl);
+
+  if (!hasWorker && !hasChannel) {
+    return '挂机刷课时可将异常/完成提醒推送到手机，或配合 Worker 查看实时看板';
+  }
+
+  const parts = [];
+  parts.push(mode === 'worker' ? (hasWorker ? 'Worker 中继' : 'Worker 模式(未填地址)') : '直连推送');
+  parts.push(ch === 'none' ? '仅网页看板' : (hasChannel ? meta.shortName : `${meta.shortName}(未填参数)`));
+  if (reportMin > 0) parts.push(`每 ${reportMin} 分汇报`);
+  return parts.join(' · ');
+}
 
 /**
- * Bind remote monitoring & push notification settings card in the panel.
+ * Bind the compact remote monitoring summary card inside the drawer panel.
+ * Full multi-step configuration lives in remote-monitor-modal.js.
  * @param {HTMLElement} panel
  */
 function bindRemoteMonitor(panel) {
   const box = panel.querySelector('#bfw-remote-box');
-  const headerToggle = panel.querySelector('#bfw-remote-header-toggle');
-  const expandBtn = panel.querySelector('#bfw-remote-expand-btn');
   const masterToggle = panel.querySelector('#bfw-toggle-remote-monitor');
   const badgeEl = panel.querySelector('#bfw-remote-badge');
-  const endpointEl = panel.querySelector('#bfw-remote-endpoint');
-  const tokenEl = panel.querySelector('#bfw-remote-token');
-  const deviceNameEl = panel.querySelector('#bfw-remote-device-name');
-  const channelEl = panel.querySelector('#bfw-remote-channel');
-  const urlField = panel.querySelector('#bfw-remote-url-field');
-  const urlLabel = panel.querySelector('#bfw-remote-url-label');
-  const urlInput = panel.querySelector('#bfw-remote-notify-url');
-  const extraField = panel.querySelector('#bfw-remote-extra-field');
-  const extraLabel = panel.querySelector('#bfw-remote-extra-label');
-  const extraInput = panel.querySelector('#bfw-remote-notify-extra');
-  const alertLimitEl = panel.querySelector('#bfw-remote-alert-limit');
-  const alertFaceEl = panel.querySelector('#bfw-remote-alert-face');
-  const alertStuckEl = panel.querySelector('#bfw-remote-alert-stuck');
-  const alertLessonEl = panel.querySelector('#bfw-remote-alert-lesson');
-  const reportMinEl = panel.querySelector('#bfw-remote-report-min');
-  const offlineMinEl = panel.querySelector('#bfw-remote-offline-min');
-  const testBtn = panel.querySelector('#bfw-btn-remote-test');
+  const summaryEl = panel.querySelector('#bfw-remote-summary');
+  const configBtn = panel.querySelector('#bfw-btn-remote-config');
   const dashboardBtn = panel.querySelector('#bfw-btn-remote-dashboard');
-  const feedbackEl = panel.querySelector('#bfw-remote-feedback');
 
-  if (!box || !masterToggle || !channelEl) return;
+  if (!box || !masterToggle) return;
 
-  function setFeedback(text, kind = '') {
-    if (!feedbackEl) return;
-    feedbackEl.textContent = text;
-    feedbackEl.className = `bfw-remote-feedback${kind ? ` ${kind}` : ''}`;
+  function openModal() {
+    openRemoteMonitorModal({ onLog: appendLog });
   }
 
-  function renderChannelFields() {
-    const ch = getSetting('remoteNotifyChannel', 'none');
-    channelEl.value = ch;
-    const meta = REMOTE_CHANNEL_UI[ch];
+  function syncCard() {
+    const enabled = Boolean(getSetting('remoteMonitorEnabled', false));
+    masterToggle.checked = enabled;
+    box.classList.toggle('is-enabled', enabled);
 
-    if (urlField && urlLabel && urlInput) {
-      if (meta) {
-        urlField.style.display = '';
-        urlLabel.textContent = meta.urlLabel;
-        urlInput.placeholder = meta.urlPlaceholder;
-      } else {
-        urlField.style.display = 'none';
-      }
+    if (summaryEl) {
+      summaryEl.textContent = buildRemoteSummaryText();
     }
 
-    if (extraField && extraLabel && extraInput) {
-      if (meta?.extraLabel) {
-        extraField.style.display = '';
-        extraLabel.textContent = meta.extraLabel;
-        extraInput.placeholder = meta.extraPlaceholder || '';
-      } else {
-        extraField.style.display = 'none';
-      }
+    if (dashboardBtn) {
+      const url = getRemoteDashboardUrl();
+      dashboardBtn.disabled = !url;
+      dashboardBtn.title = url
+        ? `打开远程监控看板 (${url})`
+        : '需在「配置监控」中选择 Worker 模式并填写地址';
     }
   }
-
-  function refreshDashboardButton() {
-    if (!dashboardBtn) return;
-    const url = getRemoteDashboardUrl();
-    dashboardBtn.disabled = !url;
-    dashboardBtn.title = url ? `打开远程监控看板 (${url})` : '请先填写 Cloudflare Worker 地址';
-  }
-
-  function syncInputsFromSettings() {
-    masterToggle.checked = Boolean(getSetting('remoteMonitorEnabled', false));
-    if (endpointEl && document.activeElement !== endpointEl) endpointEl.value = getSetting('remoteEndpoint', '');
-    if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = getSetting('remoteToken', '');
-    if (deviceNameEl && document.activeElement !== deviceNameEl) deviceNameEl.value = getSetting('remoteDeviceName', '');
-    if (urlInput && document.activeElement !== urlInput) urlInput.value = getSetting('remoteNotifyUrl', '');
-    if (extraInput && document.activeElement !== extraInput) extraInput.value = getSetting('remoteNotifyExtra', '');
-    if (alertLimitEl) alertLimitEl.checked = Boolean(getSetting('remoteAlertLimitReached', true));
-    if (alertFaceEl) alertFaceEl.checked = Boolean(getSetting('remoteAlertFaceFailure', true));
-    if (alertStuckEl) alertStuckEl.checked = Boolean(getSetting('remoteAlertVideoStuck', true));
-    if (alertLessonEl) alertLessonEl.checked = Boolean(getSetting('remoteAlertLessonDone', true));
-    if (reportMinEl && document.activeElement !== reportMinEl) {
-      reportMinEl.value = String(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN));
-    }
-    if (offlineMinEl && document.activeElement !== offlineMinEl) {
-      offlineMinEl.value = String(getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN));
-    }
-    renderChannelFields();
-    refreshDashboardButton();
-  }
-
-  function toggleExpanded() {
-    box.classList.toggle('expanded');
-  }
-
-  if (headerToggle) headerToggle.addEventListener('click', toggleExpanded);
-  if (expandBtn) expandBtn.addEventListener('click', toggleExpanded);
 
   masterToggle.addEventListener('change', () => {
     const enabled = masterToggle.checked;
     setSetting('remoteMonitorEnabled', enabled);
     if (enabled) {
-      // Auto-expand when user turns it on without configuring endpoint/channel yet
-      const hasConfig = Boolean(getSetting('remoteEndpoint', '') || getSetting('remoteNotifyUrl', ''));
-      if (!hasConfig) box.classList.add('expanded');
       appendLog('远程监控与推送已开启');
+      // If nothing is configured yet, guide the user straight into the config modal
+      const hasWorker = Boolean(getEffectiveWorkerEndpoint());
+      const hasChannel = getSetting('remoteNotifyChannel', 'none') !== 'none'
+        && Boolean(String(getSetting('remoteNotifyUrl', '') || '').trim());
+      if (!hasWorker && !hasChannel) {
+        openModal();
+      }
     } else {
       appendLog('远程监控与推送已关闭');
     }
+    syncCard();
   });
 
-  if (endpointEl) {
-    endpointEl.addEventListener('change', () => {
-      setSetting('remoteEndpoint', endpointEl.value.trim());
-      refreshDashboardButton();
-    });
-  }
-  if (tokenEl) {
-    tokenEl.addEventListener('change', () => {
-      setSetting('remoteToken', tokenEl.value.trim());
-      refreshDashboardButton();
-    });
-  }
-  if (deviceNameEl) {
-    deviceNameEl.addEventListener('change', () => {
-      setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
-    });
-  }
-  channelEl.addEventListener('change', () => {
-    setSetting('remoteNotifyChannel', channelEl.value);
-    renderChannelFields();
-  });
-  if (urlInput) {
-    urlInput.addEventListener('change', () => {
-      setSetting('remoteNotifyUrl', urlInput.value.trim());
-    });
-  }
-  if (extraInput) {
-    extraInput.addEventListener('change', () => {
-      setSetting('remoteNotifyExtra', extraInput.value.trim());
-    });
-  }
-
-  if (alertLimitEl) alertLimitEl.addEventListener('change', () => setSetting('remoteAlertLimitReached', alertLimitEl.checked));
-  if (alertFaceEl) alertFaceEl.addEventListener('change', () => setSetting('remoteAlertFaceFailure', alertFaceEl.checked));
-  if (alertStuckEl) alertStuckEl.addEventListener('change', () => setSetting('remoteAlertVideoStuck', alertStuckEl.checked));
-  if (alertLessonEl) alertLessonEl.addEventListener('change', () => setSetting('remoteAlertLessonDone', alertLessonEl.checked));
-
-  if (reportMinEl) {
-    reportMinEl.addEventListener('change', () => {
-      const raw = Number(reportMinEl.value);
-      const clamped = Number.isFinite(raw)
-        ? Math.min(REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(raw)))
-        : REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN;
-      reportMinEl.value = String(clamped);
-      setSetting('remoteReportIntervalMin', clamped);
-    });
-  }
-
-  if (offlineMinEl) {
-    offlineMinEl.addEventListener('change', () => {
-      const raw = Number(offlineMinEl.value);
-      const clamped = Number.isFinite(raw)
-        ? Math.min(REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(raw)))
-        : REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN;
-      offlineMinEl.value = String(clamped);
-      setSetting('remoteOfflineThresholdMin', clamped);
-    });
-  }
-
-  if (testBtn) {
-    testBtn.addEventListener('click', async () => {
-      // Flush any unblurred input edits before testing
-      if (endpointEl) setSetting('remoteEndpoint', endpointEl.value.trim());
-      if (tokenEl) setSetting('remoteToken', tokenEl.value.trim());
-      if (deviceNameEl) setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
-      if (urlInput) setSetting('remoteNotifyUrl', urlInput.value.trim());
-      if (extraInput) setSetting('remoteNotifyExtra', extraInput.value.trim());
-      refreshDashboardButton();
-
-      testBtn.disabled = true;
-      setFeedback('正在发送测试推送…');
-      try {
-        const res = await sendTestNotification();
-        setFeedback(res.message, res.ok ? 'ok' : 'error');
-        appendLog(res.ok ? `远程监控测试成功：${res.message}` : `远程监控测试失败：${res.message}`);
-      } catch (e) {
-        setFeedback(`测试异常：${e?.message || e}`, 'error');
-      } finally {
-        testBtn.disabled = false;
-      }
-    });
-  }
+  if (configBtn) configBtn.addEventListener('click', openModal);
+  if (summaryEl) summaryEl.addEventListener('click', openModal);
 
   if (dashboardBtn) {
     dashboardBtn.addEventListener('click', () => {
@@ -623,26 +477,19 @@ function bindRemoteMonitor(panel) {
     badgeEl.className = `bfw-remote-badge${st.state && st.state !== 'idle' ? ` is-${st.state}` : ''}`;
   });
 
-  // Sync UI when settings change programmatically (e.g. ZIP import)
   for (const key of [
     'remoteMonitorEnabled',
+    'remoteMode',
     'remoteEndpoint',
     'remoteToken',
-    'remoteDeviceName',
     'remoteNotifyChannel',
     'remoteNotifyUrl',
-    'remoteNotifyExtra',
-    'remoteAlertLimitReached',
-    'remoteAlertFaceFailure',
-    'remoteAlertVideoStuck',
-    'remoteAlertLessonDone',
     'remoteReportIntervalMin',
-    'remoteOfflineThresholdMin',
   ]) {
-    onChange(key, syncInputsFromSettings);
+    onChange(key, syncCard);
   }
 
-  syncInputsFromSettings();
+  syncCard();
 }
 
 /**

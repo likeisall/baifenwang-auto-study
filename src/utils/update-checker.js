@@ -11,7 +11,7 @@
  *     ignoreVersion, clearIgnoredVersion.
  */
 
-import { SCRIPT_VERSION, UPDATE_API_URL } from '../config.js';
+import { SCRIPT_VERSION, UPDATE_API_URL, GITHUB_REPO, RAW_SCRIPT_URL } from '../config.js';
 import * as logger from './logger.js';
 import { getStorageAdapter } from './storage-adapter.js';
 
@@ -123,7 +123,29 @@ export function clearIgnoredVersion() {
 }
 
 /**
- * Fetch update info from the API with a timeout.
+ * Parse simple bullet points from a GitHub Release markdown body into changelog entries.
+ * @param {string} body
+ * @returns {Array<{type: string, title: string, description?: string}>}
+ */
+function parseReleaseBody(body) {
+  if (!body || typeof body !== 'string') return [];
+  const items = [];
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = line.match(/^[-*]\s+(?:\*\*(.+?)\*\*\s*[—\-:：]\s*)?(.+)$/);
+    if (!m) continue;
+    const title = (m[1] || m[2]).trim().slice(0, 80);
+    const description = m[1] ? m[2].trim().slice(0, 200) : '';
+    if (!title || /^https?:\/\//i.test(title)) continue;
+    items.push({ type: 'feat', title, description });
+    if (items.length >= 10) break;
+  }
+  return items;
+}
+
+/**
+ * Fetch update info from the custom Worker API (when configured) or
+ * directly from GitHub Releases for GITHUB_REPO.
  * @returns {Promise<UpdateResult>}
  */
 async function fetchUpdateInfo() {
@@ -131,49 +153,87 @@ async function fetchUpdateInfo() {
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
-    // Step 1 — check endpoint returns hasUpdate + version + downloadUrl
-    const checkUrl = `${UPDATE_API_URL}/api/v1/check?version=${encodeURIComponent(SCRIPT_VERSION)}`;
-    const checkRes = await fetch(checkUrl, {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
+    // Path A: Custom Update API (if configured)
+    if (UPDATE_API_URL) {
+      const checkUrl = `${UPDATE_API_URL}/api/v1/check?version=${encodeURIComponent(SCRIPT_VERSION)}`;
+      const checkRes = await fetch(checkUrl, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
 
-    if (!checkRes.ok) throw new Error(`HTTP ${checkRes.status}`);
-    const check = await checkRes.json();
+      if (!checkRes.ok) throw new Error(`HTTP ${checkRes.status}`);
+      const check = await checkRes.json();
 
-    if (!check.hasUpdate) {
+      if (!check.hasUpdate) {
+        return {
+          hasUpdate: false,
+          latestVersion: check.version ?? SCRIPT_VERSION,
+          downloadUrl: check.downloadUrl ?? '',
+          changelog: [],
+          releaseUrl: '',
+          checkedAt: new Date().toISOString(),
+        };
+      }
+
+      let changelog = [];
+      let releaseUrl = '';
+      try {
+        const releaseUrl_ = `${UPDATE_API_URL}/api/v1/releases/${encodeURIComponent(check.version)}`;
+        const releaseRes = await fetch(releaseUrl_, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (releaseRes.ok) {
+          const release = await releaseRes.json();
+          changelog = Array.isArray(release.changelog) ? release.changelog : [];
+          releaseUrl = release.source?.releaseUrl ?? '';
+        }
+      } catch { /* changelog fetch failure is non-fatal — still show update badge */ }
+
       return {
-        hasUpdate: false,
-        latestVersion: check.version ?? SCRIPT_VERSION,
-        downloadUrl: check.downloadUrl ?? '',
-        changelog: [],
-        releaseUrl: '',
+        hasUpdate: true,
+        latestVersion: check.version,
+        downloadUrl: check.downloadUrl,
+        changelog,
+        releaseUrl,
         checkedAt: new Date().toISOString(),
       };
     }
 
-    // Step 2 — fetch full release metadata for changelog (only when update exists)
-    let changelog = [];
-    let releaseUrl = '';
-    try {
-      const releaseUrl_ = `${UPDATE_API_URL}/api/v1/releases/${encodeURIComponent(check.version)}`;
-      const releaseRes = await fetch(releaseUrl_, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      });
-      if (releaseRes.ok) {
-        const release = await releaseRes.json();
-        changelog = Array.isArray(release.changelog) ? release.changelog : [];
-        releaseUrl = release.source?.releaseUrl ?? '';
-      }
-    } catch { /* changelog fetch failure is non-fatal — still show update badge */ }
+    // Path B: GitHub Releases API for this repository
+    const ghApiUrl = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+    const ghRes = await fetch(ghApiUrl, {
+      signal: controller.signal,
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+
+    // No published releases yet — treat gracefully as up-to-date
+    if (ghRes.status === 404) {
+      return {
+        hasUpdate: false,
+        latestVersion: SCRIPT_VERSION,
+        downloadUrl: RAW_SCRIPT_URL,
+        changelog: [],
+        releaseUrl: `https://github.com/${GITHUB_REPO}/releases`,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+
+    if (!ghRes.ok) throw new Error(`GitHub API HTTP ${ghRes.status}`);
+    const rel = await ghRes.json();
+    const latestVer = String(rel.tag_name || '').replace(/^v/i, '').trim() || SCRIPT_VERSION;
+    const hasUpdate = compareSemver(SCRIPT_VERSION, latestVer) < 0;
+
+    const userJsAsset = Array.isArray(rel.assets)
+      ? rel.assets.find((a) => typeof a?.name === 'string' && a.name.endsWith('.user.js') && !a.name.endsWith('.min.user.js'))
+      : null;
 
     return {
-      hasUpdate: true,
-      latestVersion: check.version,
-      downloadUrl: check.downloadUrl,
-      changelog,
-      releaseUrl,
+      hasUpdate,
+      latestVersion: latestVer,
+      downloadUrl: userJsAsset?.browser_download_url || RAW_SCRIPT_URL,
+      changelog: hasUpdate ? parseReleaseBody(rel.body || '') : [],
+      releaseUrl: rel.html_url || `https://github.com/${GITHUB_REPO}/releases`,
       checkedAt: new Date().toISOString(),
     };
   } finally {

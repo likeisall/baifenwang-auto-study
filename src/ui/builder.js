@@ -125,6 +125,48 @@ export function syncStudyLimitNodeSelection() {
     selectEl.value = hasOption ? effectiveKey : '';
   }
 
+  // Update full-text target preview card (solves native <select> truncation for long titles)
+  const previewEl = panelEl.querySelector('#bfw-limit-node-preview');
+  const previewTypeEl = panelEl.querySelector('#bfw-limit-node-type');
+  const previewTextEl = panelEl.querySelector('#bfw-limit-node-text');
+  if (previewEl && previewTypeEl && previewTextEl) {
+    let resolvedType = '';
+    let resolvedText = '';
+    if (effectiveKey) {
+      if (catalog) {
+        const ch = catalog.chapters.find((c) => c.key === effectiveKey);
+        if (ch) {
+          resolvedType = '整章';
+          resolvedText = `${ch.name} (${ch.completedLessons}/${ch.totalLessons})`;
+        } else {
+          const les = catalog.flatLessons.find((l) => l.key === effectiveKey);
+          if (les) {
+            resolvedType = '课时';
+            resolvedText = les.name;
+          }
+        }
+      }
+      if (!resolvedText) {
+        const cachedLabel = getSetting('studyLimitNodeLabel', '');
+        resolvedType = effectiveKey.startsWith('chapter:') ? '整章' : '课时';
+        resolvedText = cachedLabel || effectiveKey;
+      }
+    }
+
+    if (resolvedText) {
+      previewEl.classList.add('has-target');
+      previewTypeEl.textContent = resolvedType;
+      previewTypeEl.style.display = '';
+      previewTextEl.textContent = resolvedText;
+    } else {
+      previewEl.classList.remove('has-target');
+      previewTypeEl.style.display = 'none';
+      previewTextEl.textContent = (!catalog || catalog.chapters.length === 0)
+        ? '进入课程播放页加载目录后，可快捷选点或从下方列表选择停止节点'
+        : '尚未选择停止节点 — 刷完目标章/节后将自动暂停并关闭自动刷课';
+    }
+  }
+
   // Update quick-pick chips (本节结束 / 本章结束 / 下一节)
   const quickBtns = panelEl.querySelectorAll('.bfw-limit-quick-btn');
   if (!quickBtns.length) return;
@@ -1181,14 +1223,21 @@ function createPanelDOM() {
             <div class="bfw-limit-node-config" id="bfw-limit-node-config" style="display: none;">
               <div class="bfw-limit-node-quick" id="bfw-limit-node-quick">
                 <span class="bfw-limit-input-prefix">快捷选点</span>
-                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-lesson" disabled>本节结束</button>
-                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-chapter" disabled>本章结束</button>
-                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="next-lesson" disabled>下一节</button>
+                <div class="bfw-limit-quick-group">
+                  <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-lesson" disabled>本节结束</button>
+                  <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-chapter" disabled>本章结束</button>
+                  <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="next-lesson" disabled>下一节</button>
+                </div>
               </div>
-              <select class="bfw-limit-node-select" id="bfw-limit-node-select" aria-label="选择刷完后停止的章节或课时">
-                <option value="">等待课程目录加载…</option>
-              </select>
-              <div class="bfw-limit-node-hint">刷完所选章节或课时后自动暂停视频并关闭自动刷课</div>
+              <div class="bfw-limit-select-wrap">
+                <select class="bfw-limit-node-select" id="bfw-limit-node-select" aria-label="选择刷完后停止的章节或课时">
+                  <option value="">等待课程目录加载…</option>
+                </select>
+              </div>
+              <div class="bfw-limit-node-preview" id="bfw-limit-node-preview">
+                <span class="bfw-limit-node-type" id="bfw-limit-node-type" style="display: none;">课时</span>
+                <span class="bfw-limit-node-text" id="bfw-limit-node-text">进入课程播放页加载目录后，可选择停止节点</span>
+              </div>
             </div>
             <div class="bfw-limit-progress" id="bfw-limit-progress" style="display: none;">
               <div class="bfw-limit-progress-head">
@@ -1216,83 +1265,23 @@ function createPanelDOM() {
 
           <div class="bfw-remote-box" id="bfw-remote-box">
             <div class="bfw-remote-header">
-              <div class="bfw-remote-header-left" id="bfw-remote-header-toggle" title="点击展开/收起远程监控配置">
+              <div class="bfw-remote-header-left">
                 <span class="bfw-remote-title">${icons.send} 远程监控与推送</span>
                 <span class="bfw-remote-badge" id="bfw-remote-badge">未开启</span>
               </div>
               <div class="bfw-remote-header-right">
-                <button type="button" class="bfw-remote-expand-btn" id="bfw-remote-expand-btn" title="展开/收起配置">${icons.chevronDown}</button>
                 <label class="bfw-toggle">
                   <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-remote-monitor" />
                   <span class="bfw-toggle-slider"></span>
                 </label>
               </div>
             </div>
-            <div class="bfw-remote-body" id="bfw-remote-body">
-              <div class="bfw-remote-field">
-                <label for="bfw-remote-endpoint">Cloudflare Worker 中继地址（支持看板、离线告警与防跨域）</label>
-                <input type="url" class="bfw-remote-input" id="bfw-remote-endpoint" placeholder="https://your-worker.workers.dev（留空仅直连）" />
-              </div>
-              <div class="bfw-remote-grid-2">
-                <div class="bfw-remote-field">
-                  <label for="bfw-remote-token">访问密钥 Token</label>
-                  <input type="password" class="bfw-remote-input" id="bfw-remote-token" placeholder="可选，对应 MONITOR_TOKEN" />
-                </div>
-                <div class="bfw-remote-field">
-                  <label for="bfw-remote-device-name">设备名称</label>
-                  <input type="text" class="bfw-remote-input" id="bfw-remote-device-name" placeholder="如：宿舍电脑" maxlength="60" />
-                </div>
-              </div>
-              <div class="bfw-remote-field">
-                <label for="bfw-remote-channel">消息推送渠道</label>
-                <select class="bfw-remote-select" id="bfw-remote-channel">
-                  <option value="none">不推送（仅看板监控）</option>
-                  <option value="bark">Bark（iOS 推送）</option>
-                  <option value="telegram">Telegram Bot</option>
-                  <option value="feishu">飞书自定义机器人</option>
-                  <option value="dingtalk">钉钉自定义机器人</option>
-                  <option value="wecom">企业微信群机器人</option>
-                  <option value="serverchan">Server酱</option>
-                  <option value="webhook">自定义 Webhook (JSON)</option>
-                </select>
-              </div>
-              <div class="bfw-remote-field" id="bfw-remote-url-field" style="display: none;">
-                <label for="bfw-remote-notify-url" id="bfw-remote-url-label">推送地址</label>
-                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-url" placeholder="" />
-              </div>
-              <div class="bfw-remote-field" id="bfw-remote-extra-field" style="display: none;">
-                <label for="bfw-remote-notify-extra" id="bfw-remote-extra-label">附加参数</label>
-                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-extra" placeholder="" />
-              </div>
-              <div class="bfw-remote-checks">
-                <label class="bfw-remote-check">
-                  <input type="checkbox" id="bfw-remote-alert-limit" checked /> 达标/到节点停
-                </label>
-                <label class="bfw-remote-check">
-                  <input type="checkbox" id="bfw-remote-alert-face" checked /> 人脸验证失败
-                </label>
-                <label class="bfw-remote-check">
-                  <input type="checkbox" id="bfw-remote-alert-stuck" checked /> 卡住/页面离线
-                </label>
-                <label class="bfw-remote-check">
-                  <input type="checkbox" id="bfw-remote-alert-lesson" checked /> 每节完成通知
-                </label>
-              </div>
-              <div class="bfw-remote-grid-2">
-                <div class="bfw-remote-field">
-                  <label for="bfw-remote-report-min">定时汇报 (分钟, 0关)</label>
-                  <input type="number" class="bfw-remote-input" id="bfw-remote-report-min" min="0" max="240" step="5" value="30" />
-                </div>
-                <div class="bfw-remote-field">
-                  <label for="bfw-remote-offline-min">离线判定 (分钟)</label>
-                  <input type="number" class="bfw-remote-input" id="bfw-remote-offline-min" min="2" max="60" step="1" value="3" />
-                </div>
-              </div>
-              <div class="bfw-remote-actions">
-                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-test">${icons.send} 测试推送</button>
-                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-dashboard" disabled>打开看板</button>
-              </div>
-              <div class="bfw-remote-feedback" id="bfw-remote-feedback"></div>
+            <div class="bfw-remote-summary" id="bfw-remote-summary" title="点击配置远程监控与推送">
+              挂机刷课时可将异常/完成提醒推送到手机，或配合 Worker 查看实时看板
+            </div>
+            <div class="bfw-remote-actions">
+              <button type="button" class="bfw-btn bfw-btn-ghost bfw-remote-cfg-btn" id="bfw-btn-remote-config">${icons.settings} 配置监控</button>
+              <button type="button" class="bfw-btn bfw-btn-ghost bfw-remote-dash-btn" id="bfw-btn-remote-dashboard" disabled>${icons.externalLink} 打开看板</button>
             </div>
           </div>
         </div>
@@ -1378,15 +1367,19 @@ function createPanelDOM() {
 }
 
 /**
- * Inject CSS styles into the page if not already present.
+ * Inject or refresh CSS styles into the page.
+ * Always overwrites any existing `#bfw-styles` element and moves it to the end
+ * of `<head>` so a stale userscript instance can never leave new UI unstyled.
  */
 function injectStyles() {
-  if (document.getElementById('bfw-styles')) return;
-
-  const style = document.createElement('style');
-  style.id = 'bfw-styles';
+  let style = document.getElementById('bfw-styles');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'bfw-styles';
+  }
+  style.setAttribute('data-bfw-version', SCRIPT_VERSION);
   style.textContent = STYLES;
-  document.head.appendChild(style);
+  (document.head || document.documentElement).appendChild(style);
 }
 
 /**
@@ -1433,6 +1426,9 @@ export function setStatus(active, text) {
  */
 export function buildUI() {
   if (panelEl) return panelEl;
+
+  // Remove stale panels/overlays left behind if an older copy of the script ran first
+  document.querySelectorAll('.bfw-panel, .bfw-rm-overlay, .bfw-ie-overlay').forEach((el) => el.remove());
 
   injectStyles();
   panelEl = createPanelDOM();
@@ -1546,7 +1542,7 @@ export function showExportModal() {
           <span class="bfw-ie-section-icon">${icons.settings}</span>
           <div class="bfw-ie-section-info">
             <div class="bfw-ie-section-name">设置</div>
-            <div class="bfw-ie-section-detail">6 项配置</div>
+            <div class="bfw-ie-section-detail">开关、限额与远程监控配置</div>
           </div>
           <span class="bfw-ie-section-size">~0.2 KB</span>
         </div>

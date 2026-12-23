@@ -27,12 +27,26 @@ import { handleMonitorRequest, checkOfflineDevices, corsHeaders } from './monito
 // Embedded release catalog — update on each release
 // ---------------------------------------------------------------------------
 
-const LATEST_VERSION = '1.3.0';
-const GITHUB_REPO = 'TheSkyC/baifenwang-auto-study';
+const LATEST_VERSION = '1.4.0';
+const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
 const DOWNLOAD_PATH = '/latest.user.js';
 
 /** @type {Record<string, object>} */
 const RELEASES = {
+  '1.4.0': {
+    version: '1.4.0',
+    publishedAt: '2026-12-24T00:00:00Z',
+    downloadUrl: `https://github.com/${GITHUB_REPO}/releases/download/v1.4.0/baifenwang-auto-study.user.js`,
+    changelog: [
+      { type: 'feat', title: '单次刷课限额（按节数/按时长/到节点）', description: '支持按节数、有效播放时长或指定章节/课时节点自动停止，新增快捷选点与完整节点名预览' },
+      { type: 'feat', title: '远程监控与多渠道推送', description: '独立配置弹窗，清晰区分直连推送与 Cloudflare Worker 中继+看板模式，支持 7 种推送渠道与离线告警' },
+      { type: 'fix', title: '刷课限额可靠性与自愈增强', description: '仅统计有效播放时长、核验 100% 进度完成、缓冲假死三级自愈，达标停止时保留过人脸开关' },
+      { type: 'fix', title: '修复样式注入被旧版阻塞与移动端溢出', description: '强制刷新最新样式并清理重复实例，强化暗色主题表单作用域与窄屏适配' },
+    ],
+    source: {
+      releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v1.4.0`,
+    },
+  },
   '1.3.0': {
     version: '1.3.0',
     publishedAt: '2026-06-29T00:00:00Z',

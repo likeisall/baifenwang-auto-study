@@ -1,8 +1,8 @@
 # 百分网自动刷课助手
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue)](https://github.com/TheSkyC/baifenwang-auto-study/releases)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue)](https://github.com/likeisall/baifenwang-auto-study/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
-[![Install](https://img.shields.io/badge/Install-直接安装-orange)](https://github.com/TheSkyC/baifenwang-auto-study/releases/latest)
+[![Install](https://img.shields.io/badge/Install-直接安装-orange)](https://raw.githubusercontent.com/likeisall/baifenwang-auto-study/master/dist/baifenwang-auto-study.user.js)
 
 专为百分网（tj.100.wang）设计的网课自动化助手。通过 Canvas 替换摄像头视频流、图像池人脸优选、React 状态监听，全自动完成人脸验证拍照、课程播放、进度追踪，并内置防切屏检测绕过、版本更新检查、学习统计等功能。
 
@@ -29,7 +29,9 @@
 - **React 状态直读** — 读取 React 内部状态获取课程结构（章节/课时/进度）
 - **进度追踪** — 实时显示「本章进度」和「总体进度」两条进度条，附带剩余时间估算
 - **自动播放** — 进入页面自动点击播放按钮
-- **卡住恢复** — 检测到视频长时间暂停自动恢复播放
+- **卡住恢复** — 检测到视频长时间暂停或缓冲假死自动恢复播放
+- **单次刷课限额** — 支持按节数、按有效播放时长、或刷到指定章节/课时节点后自动停止（带快捷选点与完整节点名预览）
+- **远程监控与多渠道推送** — 支持直连推送（Bark / Telegram / 自定义 Webhook）与 Cloudflare Worker 中继模式（手机实时看板、离线告警、免跨域转发至飞书/钉钉/企业微信/Server酱）
 - **学习统计** — 今日/本周/全部三级统计面板，课程明细列表，七日学习趋势图
 
 ### 防切屏检测绕过
@@ -67,7 +69,7 @@
 
 ```bash
 # 克隆仓库
-git clone https://github.com/TheSkyC/baifenwang-auto-study.git
+git clone https://github.com/likeisall/baifenwang-auto-study.git
 cd baifenwang-auto-study
 
 # 安装依赖

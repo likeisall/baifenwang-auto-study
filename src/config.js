@@ -6,10 +6,12 @@
 
 // Script metadata
 export const SCRIPT_NAME = '百分网自动刷课助手';
-export const SCRIPT_VERSION = '1.3.0';
-export const GITHUB_URL = 'https://github.com/TheSkyC/baifenwang-auto-study';
-export const GREASYFORK_URL = 'https://greasyfork.org/zh-CN/scripts/583943';
-export const UPDATE_API_URL = 'https://baifenwang-auto-study.tarxf.com';
+export const SCRIPT_VERSION = '1.4.0';
+export const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
+export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
+export const GREASYFORK_URL = '';
+export const UPDATE_API_URL = '';
+export const RAW_SCRIPT_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/master/dist/baifenwang-auto-study.user.js`;
 
 // Log level
 export const LOG_LEVEL = {

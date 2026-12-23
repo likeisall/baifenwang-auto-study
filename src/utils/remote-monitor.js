@@ -115,11 +115,32 @@ export function normalizeWorkerEndpoint(raw) {
 }
 
 /**
+ * Return the active remote monitoring mode ('direct' | 'worker').
+ * Falls back gracefully when upgrading from older configs.
+ * @returns {'direct'|'worker'}
+ */
+export function getEffectiveRemoteMode() {
+  const mode = getSetting('remoteMode', '');
+  if (mode === 'direct' || mode === 'worker') return mode;
+  return normalizeWorkerEndpoint(getSetting('remoteEndpoint', '')) ? 'worker' : 'direct';
+}
+
+/**
+ * Return the active Worker endpoint if running in 'worker' mode, or '' in 'direct' mode.
+ * Keeping the saved URL intact lets users switch modes without losing configuration.
+ * @returns {string}
+ */
+export function getEffectiveWorkerEndpoint() {
+  if (getEffectiveRemoteMode() !== 'worker') return '';
+  return normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+}
+
+/**
  * Build the mobile dashboard URL for the configured Worker endpoint.
  * @returns {string}
  */
 export function getRemoteDashboardUrl() {
-  const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+  const endpoint = getEffectiveWorkerEndpoint();
   if (!endpoint) return '';
   const token = String(getSetting('remoteToken', '') || '').trim();
   return token
@@ -320,7 +341,7 @@ export async function sendRemoteAlert(event, opts) {
     }
   }
 
-  const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+  const endpoint = getEffectiveWorkerEndpoint();
   const notifyConfig = getNotifyConfig();
   const payload = {
     deviceId: getRemoteDeviceId(),
@@ -381,13 +402,16 @@ export async function sendRemoteAlert(event, opts) {
 export async function sendHeartbeat(force = false, bypassEnabled = false) {
   if (!bypassEnabled && !getSetting('remoteMonitorEnabled', false)) return false;
 
-  const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+  const mode = getEffectiveRemoteMode();
+  const endpoint = getEffectiveWorkerEndpoint();
   if (!endpoint) {
     const cfg = getNotifyConfig();
-    if (cfg.channel !== 'none' && cfg.url) {
-      setConnectionStatus('direct', '直连推送模式（无看板/离线告警）');
+    if (mode === 'worker') {
+      setConnectionStatus('idle', '待填 Worker 地址');
+    } else if (cfg.channel !== 'none' && cfg.url) {
+      setConnectionStatus('direct', '直连推送中');
     } else {
-      setConnectionStatus('idle', '请配置 Worker 或推送渠道');
+      setConnectionStatus('idle', '待配置推送渠道');
     }
     return false;
   }
@@ -615,15 +639,20 @@ export function checkVideoStall(videoInfo, now = Date.now()) {
  * @returns {Promise<{ ok: boolean, message: string }>}
  */
 export async function sendTestNotification() {
-  const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+  const mode = getEffectiveRemoteMode();
+  const endpoint = getEffectiveWorkerEndpoint();
   const notifyCfg = getNotifyConfig();
+
+  if (mode === 'worker' && !endpoint) {
+    return { ok: false, message: '请先填写有效的 Cloudflare Worker 地址（以 http:// 或 https:// 开头）' };
+  }
 
   // If Worker is configured, test heartbeat too even if channel is 'none'
   if (endpoint && notifyCfg.channel === 'none') {
     const hbOk = await sendHeartbeat(true, true);
     return hbOk
-      ? { ok: true, message: 'Worker 心跳连通成功（未配置推送渠道）' }
-      : { ok: false, message: 'Worker 连接失败，请检查地址和密钥' };
+      ? { ok: true, message: 'Worker 心跳连通成功（当前仅使用看板，未开启消息推送）' }
+      : { ok: false, message: 'Worker 连接失败，请检查地址和访问密钥' };
   }
 
   if (endpoint) {
@@ -636,7 +665,7 @@ export async function sendTestNotification() {
     title: `🔔 测试推送 — ${getRemoteDeviceName()}`,
     body: buildProgressSummaryLines([
       '这是一条来自「百分网自动刷课助手」的远程监控测试消息。',
-      endpoint ? `监控看板：${endpoint}/monitor` : '当前为直连推送模式（未配置 Worker 中继）',
+      endpoint ? `监控看板：${endpoint}/monitor` : '当前为直连推送模式（未启用 Worker 中继）',
     ]),
   });
 }
@@ -715,6 +744,7 @@ function onRemoteConfigChange() {
 }
 
 onChange('remoteMonitorEnabled', onRemoteConfigChange);
+onChange('remoteMode', onRemoteConfigChange);
 onChange('remoteEndpoint', onRemoteConfigChange);
 onChange('remoteToken', onRemoteConfigChange);
 onChange('remoteDeviceName', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });

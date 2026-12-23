@@ -45,6 +45,8 @@ const DEFAULTS = {
   // ---- Remote monitoring & notifications (远程监控与推送) ----
   /** Master toggle for remote heartbeats and push notifications */
   remoteMonitorEnabled: false,
+  /** Operating mode: 'direct' (browser push only) | 'worker' (Cloudflare Worker relay + dashboard) */
+  remoteMode: 'direct',
   /** Cloudflare Worker base URL for status dashboard, offline alerts, and CORS-free webhook relay */
   remoteEndpoint: '',
   /** Optional Worker MONITOR_TOKEN for authenticated API calls */
@@ -105,6 +107,14 @@ export async function loadSettings() {
           if (key in parsed && typeof parsed[key] === typeof DEFAULTS[key]) {
             state[key] = parsed[key];
           }
+        }
+        // Backward-compat: legacy configs with a Worker endpoint but no remoteMode
+        // should default to 'worker' mode so existing setups keep working seamlessly.
+        if (!('remoteMode' in parsed) && String(state.remoteEndpoint || '').trim()) {
+          state.remoteMode = 'worker';
+        }
+        if (state.remoteMode !== 'direct' && state.remoteMode !== 'worker') {
+          state.remoteMode = String(state.remoteEndpoint || '').trim() ? 'worker' : 'direct';
         }
         debug('Settings: loaded from storage');
       }

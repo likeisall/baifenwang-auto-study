@@ -1,14 +1,14 @@
 {
   "name": "百分网自动刷课助手",
-  "namespace": "https://greasyfork.org/baifenwang-auto-study",
-  "version": "1.3.0",
-  "description": "自动完成百分网人脸验证与课程播放，支持防切屏检测与人脸图片管理",
-  "author": "TheSkyC",
+  "namespace": "https://github.com/likeisall/baifenwang-auto-study",
+  "version": "1.4.0",
+  "description": "自动完成百分网人脸验证与课程播放，支持防切屏检测、刷课限额、远程监控推送与人脸图片管理",
+  "author": "likeisall",
   "license": "MIT",
-  "homepageURL": "https://github.com/TheSkyC/baifenwang-auto-study",
-  "supportURL": "https://github.com/TheSkyC/baifenwang-auto-study/issues",
-  "updateURL": "https://baifenwang-auto-study.tarxf.com/latest.user.js",
-  "downloadURL": "https://baifenwang-auto-study.tarxf.com/latest.user.js",
+  "homepageURL": "https://github.com/likeisall/baifenwang-auto-study",
+  "supportURL": "https://github.com/likeisall/baifenwang-auto-study/issues",
+  "updateURL": "https://raw.githubusercontent.com/likeisall/baifenwang-auto-study/master/dist/baifenwang-auto-study.user.js",
+  "downloadURL": "https://raw.githubusercontent.com/likeisall/baifenwang-auto-study/master/dist/baifenwang-auto-study.user.js",
   "match": [
     "*://*.tj.100.wang/*"
   ],

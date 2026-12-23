@@ -10,8 +10,8 @@
  *   TAG              v1.1.0   (git tag)
  *   SHA256           hex
  *   SIZE             bytes
- *   REPO             TheSkyC/baifenwang-auto-study
- *   CDN_BASE         https://cdn.tarxf.com | empty
+ *   REPO             likeisall/baifenwang-auto-study
+ *   CDN_BASE         https://cdn.example.com | empty
  *   CHANGELOG_PATH   absolute path to CHANGELOG.md
  */
 
