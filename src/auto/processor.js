@@ -32,6 +32,7 @@ import { info, debug, warn } from '../utils/logger.js';
 import { appendLog, setStatus } from '../ui/builder.js';
 import { recordLastPickResult, resetNoRepeatState } from '../pool/image-pool.js';
 import { registerBodyMutationHandler } from '../utils/dom-observer.js';
+import { notifyFaceFailure } from '../utils/remote-monitor.js';
 
 let observerUnsubscribe = null;
 let retryAttempt = 0;
@@ -326,6 +327,7 @@ function exhaustRetries() {
   warn(`Retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} attempts). Stopping auto-processor.`);
   appendLog(`自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
   setStatus(false, '已停止 — 重试次数已达上限');
+  notifyFaceFailure(`人脸验证自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
   stopAutoProcessor();
 }
 
@@ -577,6 +579,7 @@ function handleCompareFailRecovery(modal) {
     warn(`Compare retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}). Stopping.`);
     appendLog(`对比重试次数已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
     setStatus(false, '已停止 — 对比重试次数已达上限');
+    notifyFaceFailure(`人脸对比重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
     transitionState('photo_taken'); // terminal state — blocks Watchdog and new sequences
     return true; // modal is present; caller should not start a new sequence
   }
@@ -765,6 +768,7 @@ function checkAndStartSequence() {
       transitionState('photo_taken');
       appendLog('对比重试已达上限，已暂停 — 请手动操作');
       setStatus(false, '已暂停 — 对比重试已达上限');
+      notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
     }
     return true;
   }
@@ -791,6 +795,7 @@ function checkAndStartSequence() {
       transitionState('photo_taken');
       appendLog('对比重试已达上限，已暂停 — 请手动操作');
       setStatus(false, '已暂停 — 对比重试已达上限');
+      notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
       return true;
     }
     // Keep compareAttempts — watchdog fires on transient stalls, not
@@ -833,6 +838,7 @@ function checkAndStartSequence() {
     transitionState('photo_taken');
     appendLog('对比重试已达上限，已暂停 — 请手动操作');
     setStatus(false, '已暂停 — 对比重试已达上限');
+    notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
     return true;
   }
 

@@ -393,6 +393,33 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     PERSIST_INTERVAL_MS: 5000,
   };
 
+  // Remote monitor device ID storage key
+  const REMOTE_DEVICE_ID_KEY = 'bfw_remote_device_id';
+
+  // Remote monitoring & push notification defaults and bounds
+  const REMOTE_MONITOR_CONFIG = {
+    /** Heartbeat upload interval to Cloudflare Worker (ms) */
+    HEARTBEAT_INTERVAL_MS: 60 * 1000,
+    /** Minimum interval between triggered heartbeats (ms) */
+    HEARTBEAT_MIN_GAP_MS: 10 * 1000,
+    /** Seconds without video currentTime advancing before firing stuck alert */
+    STUCK_NO_PROGRESS_S: 180,
+    /** Cooldown between duplicate alerts of the same event type (ms) */
+    EVENT_COOLDOWN_MS: 120 * 1000,
+    /** Default periodic progress report interval in minutes (0 = disabled) */
+    DEFAULT_REPORT_INTERVAL_MIN: 30,
+    MIN_REPORT_INTERVAL_MIN: 0,
+    MAX_REPORT_INTERVAL_MIN: 240,
+    /** Default Worker offline alert threshold in minutes */
+    DEFAULT_OFFLINE_THRESHOLD_MIN: 3,
+    MIN_OFFLINE_THRESHOLD_MIN: 2,
+    MAX_OFFLINE_THRESHOLD_MIN: 60,
+    /** Max recent log lines included in heartbeat payload */
+    MAX_LOG_LINES: 20,
+    /** Request timeout for remote push/heartbeat calls (ms) */
+    REQUEST_TIMEOUT_MS: 12000,
+  };
+
   // Progress tracker behavior thresholds
   const PROGRESS_TRACKER_CONFIG = {
     /** Sessions shorter than this (seconds) with 0 lessons completed are discarded on end. */
@@ -761,14 +788,48 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // ---- Auto-course (自动刷课) ----
     /** Enable auto-course processor — auto-plays course videos and monitors progress */
     autoCourse: false,
-    /** Study limit mode: 'none' | 'lessons' | 'minutes' */
+    /** Study limit mode: 'none' | 'lessons' | 'minutes' | 'node' */
     studyLimitMode: 'none',
     /** Target lessons per run when studyLimitMode === 'lessons' */
     studyLimitLessons: STUDY_LIMIT_CONFIG.DEFAULT_LESSONS,
     /** Target duration (minutes) per run when studyLimitMode === 'minutes' */
     studyLimitMinutes: STUDY_LIMIT_CONFIG.DEFAULT_MINUTES,
+    /** Target course node key when studyLimitMode === 'node' ('chapter:...' or 'lesson:...') */
+    studyLimitNodeKey: '',
+    /** Course ID that studyLimitNodeKey belongs to (prevents cross-course false stop) */
+    studyLimitNodeCourseId: '',
+    /** Cached display label for the selected target node (shown before React course tree loads) */
+    studyLimitNodeLabel: '',
     /** Prevent the site from detecting tab-switch / window minimization */
     disableVisibilityCheck: false,
+
+    // ---- Remote monitoring & notifications (远程监控与推送) ----
+    /** Master toggle for remote heartbeats and push notifications */
+    remoteMonitorEnabled: false,
+    /** Cloudflare Worker base URL for status dashboard, offline alerts, and CORS-free webhook relay */
+    remoteEndpoint: '',
+    /** Optional Worker MONITOR_TOKEN for authenticated API calls */
+    remoteToken: '',
+    /** Human-readable device label displayed in alerts and dashboard */
+    remoteDeviceName: '',
+    /** Push channel: 'none'|'bark'|'telegram'|'feishu'|'dingtalk'|'wecom'|'serverchan'|'webhook' */
+    remoteNotifyChannel: 'none',
+    /** Channel target URL / SendKey / Telegram Bot Token */
+    remoteNotifyUrl: '',
+    /** Extra parameter: Telegram Chat ID, or optional DingTalk/Feishu signing secret */
+    remoteNotifyExtra: '',
+    /** Alert when reaching study limit or target node */
+    remoteAlertLimitReached: true,
+    /** Alert when face verification retries exhaust / need manual intervention */
+    remoteAlertFaceFailure: true,
+    /** Alert when video stalls, fails to auto-resume, or tab goes offline */
+    remoteAlertVideoStuck: true,
+    /** Notify each time a lesson finishes */
+    remoteAlertLessonDone: true,
+    /** Periodic progress report interval in minutes (0 = disabled) */
+    remoteReportIntervalMin: REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN,
+    /** Minutes without heartbeat before Worker triggers an offline alert */
+    remoteOfflineThresholdMin: REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN,
 
     // ---- Image pool ----
     /** Enable weighted random selection based on per-image quality stats */
@@ -814,7 +875,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     loaded$1 = true;
-    info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, studyLimit=${state.studyLimitMode}(${state.studyLimitLessons}课/${state.studyLimitMinutes}分), disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
+    const limitInfo = state.studyLimitMode === 'node'
+      ? `node(${state.studyLimitNodeLabel || state.studyLimitNodeKey || '未选'})`
+      : `${state.studyLimitMode}(${state.studyLimitLessons}课/${state.studyLimitMinutes}分)`;
+    info(`Settings ready: faceAutoClick=${state.faceAutoClick}, videoReplace=${state.videoReplace}, autoCompare=${state.autoCompare}, autoCourse=${state.autoCourse}, studyLimit=${limitInfo}, disableVisibilityCheck=${state.disableVisibilityCheck}, dynamicWeight=${state.dynamicWeight}`);
   }
 
   /**
@@ -1603,23 +1667,66 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   /**
-   * @file Study limit tracker — manages per-run lesson count or duration limits.
+   * @file Study limit tracker — manages per-run lesson count, duration, or
+   * target course node (chapter / lesson) limits.
    *
    * Persists the active run state across page reloads (e.g. course transitions)
-   * so the user's "study N lessons" or "study M minutes" budget survives reloads.
+   * so the user's "study N lessons", "study M minutes", or "stop after chapter/lesson X"
+   * budget survives reloads.
    * Resets automatically when the target is reached or when autoCourse is turned off.
    */
 
 
   /**
-   * @typedef {'none'|'lessons'|'minutes'} StudyLimitMode
+   * @typedef {'none'|'lessons'|'minutes'|'node'} StudyLimitMode
+   *
+   * @typedef {Object} CourseLessonNode
+   * @property {string} key
+   * @property {'lesson'} type
+   * @property {number} chapterIndex
+   * @property {number} lessonIndex
+   * @property {number} globalIndex
+   * @property {string} chapterKey
+   * @property {string} chapterName
+   * @property {string} name
+   * @property {number} studyStatus
+   * @property {number} studyRate
+   * @property {number} duration
+   * @property {boolean} completed
+   * @property {boolean} isCurrent
+   *
+   * @typedef {Object} CourseChapterNode
+   * @property {string} key
+   * @property {'chapter'} type
+   * @property {number} chapterIndex
+   * @property {string} name
+   * @property {number} totalLessons
+   * @property {number} completedLessons
+   * @property {boolean} completed
+   * @property {CourseLessonNode[]} lessons
+   *
+   * @typedef {Object} CourseCatalog
+   * @property {string} courseId
+   * @property {CourseChapterNode[]} chapters
+   * @property {CourseLessonNode[]} flatLessons
+   * @property {Map<string, CourseChapterNode|CourseLessonNode>} byKey
+   * @property {CourseLessonNode|null} currentLesson
+   * @property {CourseChapterNode|null} currentChapter
+   * @property {string} signature
    *
    * @typedef {Object} StudyLimitState
    * @property {boolean} active
-   * @property {'lessons'|'minutes'} mode
-   * @property {number} target - Target lesson count or target seconds
-   * @property {number} completedLessons
-   * @property {number} elapsedSeconds
+   * @property {'lessons'|'minutes'|'node'} mode
+   * @property {number} [target] - Target lesson count or target seconds
+   * @property {number} [completedLessons]
+   * @property {number} [elapsedSeconds]
+   * @property {string} [courseId] - Course ID for 'node' mode
+   * @property {string} [nodeKey] - Target chapter/lesson key for 'node' mode
+   * @property {'chapter'|'lesson'} [nodeType]
+   * @property {string} [nodeLabel]
+   * @property {boolean} [baselineInitialized]
+   * @property {boolean} [targetAlreadyCompletedAtStart]
+   * @property {boolean} [wasAtOrBeforeTarget]
    * @property {number} startedAt
    * @property {number} lastTickAt
    */
@@ -1671,6 +1778,237 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   // ---------------------------------------------------------------------------
+  // Course catalog & node helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Extract a stable string ID from a React chapter/lesson object if present.
+   * @param {Object} item
+   * @returns {string|null}
+   */
+  function extractNodeId(item) {
+    if (!item || typeof item !== 'object') return null;
+    const candidates = [item.id, item.chapterId, item.courseChapterId, item.lessonId, item.videoId];
+    for (const raw of candidates) {
+      if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+      if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
+    }
+    return null;
+  }
+
+  /**
+   * Build a normalized, immutable-style course catalog from React chapter state.
+   *
+   * @param {string} courseId
+   * @param {Array|null} rawChapters
+   * @param {string|null} [domLessonName=null] - Currently playing lesson name from sidebar DOM
+   * @returns {CourseCatalog|null}
+   */
+  function buildCourseCatalog(courseId, rawChapters, domLessonName = null) {
+    if (!Array.isArray(rawChapters) || rawChapters.length === 0) return null;
+
+    /** @type {CourseChapterNode[]} */
+    const chapters = [];
+    /** @type {CourseLessonNode[]} */
+    const flatLessons = [];
+    /** @type {Map<string, CourseChapterNode|CourseLessonNode>} */
+    const byKey = new Map();
+
+    let chapterIndex = 0;
+    let globalIndex = 0;
+
+    for (const rawChapter of rawChapters) {
+      if (!rawChapter || rawChapter.chapterType !== 0) continue;
+
+      const chapterName = String(rawChapter.name || `第${chapterIndex + 1}章`).trim();
+      const chapId = extractNodeId(rawChapter);
+      const chapterKey = chapId !== null
+        ? `chapter:id:${chapId}`
+        : `chapter:idx:${chapterIndex}:${chapterName}`;
+
+      const rawLessons = Array.isArray(rawChapter.children)
+        ? rawChapter.children.filter((l) => l && l.chapterType === 1)
+        : [];
+
+      /** @type {CourseLessonNode[]} */
+      const lessons = [];
+      let completedInChapter = 0;
+
+      for (let lessonIndex = 0; lessonIndex < rawLessons.length; lessonIndex++) {
+        const rawLesson = rawLessons[lessonIndex];
+        const lessonName = String(rawLesson.name || `第${lessonIndex + 1}节`).trim();
+        const lesId = extractNodeId(rawLesson);
+        const lessonKey = lesId !== null
+          ? `lesson:id:${lesId}`
+          : `lesson:idx:${chapterIndex}-${lessonIndex}:${lessonName}`;
+
+        const studyStatus = typeof rawLesson.studyStatus === 'number' ? rawLesson.studyStatus : 0;
+        const studyRate = typeof rawLesson.studyRate === 'number' ? rawLesson.studyRate : 0;
+        const duration = typeof rawLesson.duration === 'number' && Number.isFinite(rawLesson.duration)
+          ? rawLesson.duration
+          : 0;
+        const completed = studyStatus === 3;
+        if (completed) completedInChapter++;
+
+        /** @type {CourseLessonNode} */
+        const lessonNode = {
+          key: lessonKey,
+          type: 'lesson',
+          chapterIndex,
+          lessonIndex,
+          globalIndex,
+          chapterKey,
+          chapterName,
+          name: lessonName,
+          studyStatus,
+          studyRate,
+          duration,
+          completed,
+          isCurrent: false,
+        };
+
+        lessons.push(lessonNode);
+        flatLessons.push(lessonNode);
+        byKey.set(lessonKey, lessonNode);
+        globalIndex++;
+      }
+
+      /** @type {CourseChapterNode} */
+      const chapterNode = {
+        key: chapterKey,
+        type: 'chapter',
+        chapterIndex,
+        name: chapterName,
+        totalLessons: lessons.length,
+        completedLessons: completedInChapter,
+        completed: lessons.length > 0 && completedInChapter >= lessons.length,
+        lessons,
+      };
+
+      chapters.push(chapterNode);
+      byKey.set(chapterKey, chapterNode);
+      chapterIndex++;
+    }
+
+    if (chapters.length === 0) return null;
+
+    // Determine the currently playing lesson:
+    // 1. Sidebar DOM `playIngName` (most accurate, handles replaying completed lessons)
+    // 2. React `studyStatus === 2` (in progress)
+    // 3. First unfinished lesson (`studyStatus !== 3`)
+    let currentLesson = null;
+    const trimmedDomName = typeof domLessonName === 'string' ? domLessonName.trim() : '';
+    if (trimmedDomName) {
+      const domMatches = flatLessons.filter((l) => l.name === trimmedDomName);
+      if (domMatches.length === 1) {
+        currentLesson = domMatches[0];
+      } else if (domMatches.length > 1) {
+        currentLesson = domMatches.find((l) => l.studyStatus === 2) || domMatches[0];
+      }
+    }
+    if (!currentLesson) {
+      currentLesson = flatLessons.find((l) => l.studyStatus === 2) || null;
+    }
+    if (!currentLesson) {
+      currentLesson = flatLessons.find((l) => !l.completed) || null;
+    }
+
+    if (currentLesson) {
+      currentLesson.isCurrent = true;
+    }
+
+    const currentChapter = currentLesson
+      ? /** @type {CourseChapterNode|null} */ (byKey.get(currentLesson.chapterKey) || null)
+      : null;
+
+    // Compact signature so UI only rebuilds <select> options when structure or status changes
+    const sigParts = [courseId || '', currentLesson ? currentLesson.key : ''];
+    for (const ch of chapters) {
+      sigParts.push(`C:${ch.key}:${ch.completedLessons}/${ch.totalLessons}`);
+      for (const les of ch.lessons) {
+        sigParts.push(`L:${les.key}:${les.studyStatus}:${Math.round(les.studyRate)}`);
+      }
+    }
+
+    return {
+      courseId: courseId || '',
+      chapters,
+      flatLessons,
+      byKey,
+      currentLesson,
+      currentChapter,
+      signature: sigParts.join('|'),
+    };
+  }
+
+  /**
+   * Get the inclusive ending flat-lesson index of a target chapter or lesson node.
+   * @param {CourseChapterNode|CourseLessonNode|null} targetNode
+   * @returns {number}
+   */
+  function getTargetEndGlobalIndex(targetNode) {
+    if (!targetNode) return -1;
+    if (targetNode.type === 'lesson') return targetNode.globalIndex;
+    if (targetNode.type === 'chapter' && targetNode.lessons.length > 0) {
+      return targetNode.lessons[targetNode.lessons.length - 1].globalIndex;
+    }
+    return -1;
+  }
+
+  /**
+   * Whether the current playing position is at or before the target node.
+   * @param {CourseCatalog|null} catalog
+   * @param {CourseChapterNode|CourseLessonNode|null} targetNode
+   * @returns {boolean}
+   */
+  function isCurrentAtOrBeforeTarget(catalog, targetNode) {
+    if (!catalog || !catalog.currentLesson || !targetNode) return false;
+    const endIdx = getTargetEndGlobalIndex(targetNode);
+    if (endIdx < 0) return false;
+    return catalog.currentLesson.globalIndex <= endIdx;
+  }
+
+  /**
+   * Whether the current playing position has moved strictly past the target node.
+   * @param {CourseCatalog|null} catalog
+   * @param {CourseChapterNode|CourseLessonNode|null} targetNode
+   * @returns {boolean}
+   */
+  function isCurrentStrictlyAfterTarget(catalog, targetNode) {
+    if (!catalog || !catalog.currentLesson || !targetNode) return false;
+    const endIdx = getTargetEndGlobalIndex(targetNode);
+    if (endIdx < 0) return false;
+    return catalog.currentLesson.globalIndex > endIdx;
+  }
+
+  /**
+   * Format a compact display label for a target node.
+   * @param {CourseChapterNode|CourseLessonNode|null} targetNode
+   * @param {string} [fallbackLabel='']
+   * @returns {string}
+   */
+  function formatTargetNodeLabel(targetNode, fallbackLabel = '') {
+    if (!targetNode) return fallbackLabel || '';
+    if (targetNode.type === 'chapter') return `整章「${targetNode.name}」`;
+    return `课时「${targetNode.name}」`;
+  }
+
+  /**
+   * Format the stop reason message when a target node is completed.
+   * @param {CourseChapterNode|CourseLessonNode|null} targetNode
+   * @param {string} [fallbackLabel='']
+   * @returns {string}
+   */
+  function formatTargetReachedReason(targetNode, fallbackLabel = '') {
+    if (targetNode) {
+      if (targetNode.type === 'chapter') return `已刷完目标章节（${targetNode.name}）`;
+      return `已刷完目标课时（${targetNode.name}）`;
+    }
+    if (fallbackLabel) return `已刷完目标节点（${fallbackLabel}）`;
+    return '已达节点目标';
+  }
+
+  // ---------------------------------------------------------------------------
   // Persistence (sync localStorage for reliable cross-reload & beforeunload)
   // ---------------------------------------------------------------------------
 
@@ -1680,17 +2018,39 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || !parsed.active) return null;
-      if (parsed.mode !== 'lessons' && parsed.mode !== 'minutes') return null;
-      if (typeof parsed.target !== 'number' || !Number.isFinite(parsed.target) || parsed.target <= 0) return null;
-      return {
-        active: true,
-        mode: parsed.mode,
-        target: parsed.target,
-        completedLessons: Number.isFinite(parsed.completedLessons) && parsed.completedLessons >= 0 ? parsed.completedLessons : 0,
-        elapsedSeconds: Number.isFinite(parsed.elapsedSeconds) && parsed.elapsedSeconds >= 0 ? parsed.elapsedSeconds : 0,
-        startedAt: Number.isFinite(parsed.startedAt) ? parsed.startedAt : Date.now(),
-        lastTickAt: Number.isFinite(parsed.lastTickAt) ? parsed.lastTickAt : Date.now(),
-      };
+
+      if (parsed.mode === 'lessons' || parsed.mode === 'minutes') {
+        if (typeof parsed.target !== 'number' || !Number.isFinite(parsed.target) || parsed.target <= 0) return null;
+        return {
+          active: true,
+          mode: parsed.mode,
+          target: parsed.target,
+          completedLessons: Number.isFinite(parsed.completedLessons) && parsed.completedLessons >= 0 ? parsed.completedLessons : 0,
+          elapsedSeconds: Number.isFinite(parsed.elapsedSeconds) && parsed.elapsedSeconds >= 0 ? parsed.elapsedSeconds : 0,
+          startedAt: Number.isFinite(parsed.startedAt) ? parsed.startedAt : Date.now(),
+          lastTickAt: Number.isFinite(parsed.lastTickAt) ? parsed.lastTickAt : Date.now(),
+        };
+      }
+
+      if (parsed.mode === 'node') {
+        if (typeof parsed.courseId !== 'string' || !parsed.courseId) return null;
+        if (typeof parsed.nodeKey !== 'string' || !parsed.nodeKey) return null;
+        return {
+          active: true,
+          mode: 'node',
+          courseId: parsed.courseId,
+          nodeKey: parsed.nodeKey,
+          nodeType: parsed.nodeType === 'chapter' ? 'chapter' : 'lesson',
+          nodeLabel: typeof parsed.nodeLabel === 'string' ? parsed.nodeLabel : '',
+          baselineInitialized: Boolean(parsed.baselineInitialized),
+          targetAlreadyCompletedAtStart: Boolean(parsed.targetAlreadyCompletedAtStart),
+          wasAtOrBeforeTarget: Boolean(parsed.wasAtOrBeforeTarget),
+          startedAt: Number.isFinite(parsed.startedAt) ? parsed.startedAt : Date.now(),
+          lastTickAt: Number.isFinite(parsed.lastTickAt) ? parsed.lastTickAt : Date.now(),
+        };
+      }
+
+      return null;
     } catch (e) {
       warn('StudyLimit: failed to read persisted state:', e);
       return null;
@@ -1711,7 +2071,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   // ---------------------------------------------------------------------------
-  // Core state transitions
+  // Core state transitions — lessons / minutes
   // ---------------------------------------------------------------------------
 
   function toTargetUnits(mode, limitValue) {
@@ -1724,11 +2084,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (state.mode === 'lessons') {
       return state.completedLessons >= state.target;
     }
-    return state.elapsedSeconds >= state.target;
+    if (state.mode === 'minutes') {
+      return state.elapsedSeconds >= state.target;
+    }
+    return false;
   }
 
   /**
-   * Start a new limit run or resume an unfinished persisted run of the same mode.
+   * Start a new limit run or resume an unfinished persisted run of the same mode
+   * (for 'lessons' and 'minutes').
    *
    * @param {StudyLimitMode} mode
    * @param {number} limitValue - Lesson count (if 'lessons') or minutes (if 'minutes')
@@ -1824,7 +2188,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   /**
-   * Update limit mode or target value while potentially running.
+   * Update limit mode or target value while potentially running (lessons/minutes).
    *
    * @param {StudyLimitMode} mode
    * @param {number} limitValue
@@ -1862,6 +2226,305 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     return { state: _state, reached: isReached(_state) };
   }
 
+  // ---------------------------------------------------------------------------
+  // Core state transitions — target course node (chapter / lesson)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Check whether the configured node target applies to the given courseId.
+   * @param {{ courseId: string, nodeKey: string, nodeCourseId: string }} cfg
+   * @returns {boolean}
+   */
+  function isNodeTargetConfiguredForCourse(cfg) {
+    if (!cfg || !cfg.nodeKey || !cfg.courseId) return false;
+    if (cfg.nodeCourseId && cfg.nodeCourseId !== cfg.courseId) return false;
+    return true;
+  }
+
+  /**
+   * Start or resume a node-targeted study limit run.
+   *
+   * @param {{ courseId: string, nodeKey: string, nodeCourseId: string, nodeLabel?: string }} nodeConfig
+   * @param {CourseCatalog|null} catalog
+   * @param {number} [now=Date.now()]
+   * @returns {{ state: StudyLimitState|null, resumed: boolean, reached: boolean, reason: string|null, label: string }}
+   */
+  function initOrResumeNodeLimit(nodeConfig, catalog, now = Date.now()) {
+    if (!isNodeTargetConfiguredForCourse(nodeConfig)) {
+      resetLimitState();
+      return { state: null, resumed: false, reached: false, reason: null, label: '' };
+    }
+
+    const { courseId, nodeKey, nodeLabel = '' } = nodeConfig;
+    const matchingCatalog = catalog && catalog.courseId === courseId ? catalog : null;
+    const targetNode = matchingCatalog ? matchingCatalog.byKey.get(nodeKey) || null : null;
+    const resolvedLabel = formatTargetNodeLabel(targetNode, nodeLabel);
+
+    const existing = _state || readPersistedState();
+    if (existing && existing.active && existing.mode === 'node'
+        && existing.courseId === courseId && existing.nodeKey === nodeKey) {
+      const ageMs = now - existing.lastTickAt;
+      if (ageMs >= 0 && ageMs <= STUDY_LIMIT_CONFIG.RESUME_MAX_AGE_MS) {
+        _state = {
+          ...existing,
+          nodeType: targetNode ? targetNode.type : existing.nodeType,
+          nodeLabel: resolvedLabel || existing.nodeLabel,
+          lastTickAt: now,
+        };
+        writePersistedState(_state);
+
+        if (matchingCatalog && targetNode) {
+          const evalRes = evaluateNodeLimitOnProgress(matchingCatalog, now);
+          return {
+            state: _state,
+            resumed: true,
+            reached: evalRes.reached,
+            reason: evalRes.reason,
+            label: _state.nodeLabel,
+          };
+        }
+
+        debug(`StudyLimit: resumed node run (${_state.nodeLabel || nodeKey})`);
+        return { state: _state, resumed: true, reached: false, reason: null, label: _state.nodeLabel };
+      }
+    }
+
+    const wasAtOrBefore = targetNode ? isCurrentAtOrBeforeTarget(matchingCatalog, targetNode) : false;
+    const alreadyCompleted = targetNode ? targetNode.completed : false;
+
+    _state = {
+      active: true,
+      mode: 'node',
+      courseId,
+      nodeKey,
+      nodeType: targetNode ? targetNode.type : (nodeKey.startsWith('chapter:') ? 'chapter' : 'lesson'),
+      nodeLabel: resolvedLabel,
+      baselineInitialized: Boolean(targetNode),
+      targetAlreadyCompletedAtStart: alreadyCompleted,
+      wasAtOrBeforeTarget: wasAtOrBefore,
+      startedAt: now,
+      lastTickAt: now,
+    };
+    writePersistedState(_state);
+
+    // If the target node is already completed AND the player is already strictly past it
+    // (or there is no unfinished current lesson left), stop immediately.
+    if (targetNode && alreadyCompleted && !wasAtOrBefore) {
+      return {
+        state: _state,
+        resumed: false,
+        reached: true,
+        reason: formatTargetReachedReason(targetNode, resolvedLabel),
+        label: resolvedLabel,
+      };
+    }
+
+    debug(`StudyLimit: started new node run (${resolvedLabel || nodeKey})`);
+    return { state: _state, resumed: false, reached: false, reason: null, label: resolvedLabel };
+  }
+
+  /**
+   * Update node limit config while potentially running.
+   *
+   * @param {{ courseId: string, nodeKey: string, nodeCourseId: string, nodeLabel?: string }} nodeConfig
+   * @param {CourseCatalog|null} catalog
+   * @param {boolean} autoCourseEnabled
+   * @param {number} [now=Date.now()]
+   * @returns {{ state: StudyLimitState|null, reached: boolean, reason: string|null, label: string, changed: boolean }}
+   */
+  function updateNodeLimitConfig(nodeConfig, catalog, autoCourseEnabled, now = Date.now()) {
+    if (!autoCourseEnabled || !isNodeTargetConfiguredForCourse(nodeConfig)) {
+      resetLimitState();
+      return { state: null, reached: false, reason: null, label: '', changed: false };
+    }
+
+    if (_state && _state.active && _state.mode === 'node'
+        && _state.courseId === nodeConfig.courseId
+        && _state.nodeKey === nodeConfig.nodeKey) {
+      const evalRes = catalog ? evaluateNodeLimitOnProgress(catalog, now) : { reached: false, reason: null };
+      return {
+        state: _state,
+        reached: evalRes.reached,
+        reason: evalRes.reason,
+        label: _state.nodeLabel || nodeConfig.nodeLabel || '',
+        changed: false,
+      };
+    }
+
+    // Target node changed (or switched from another mode) — start fresh baseline
+    resetLimitState();
+    const res = initOrResumeNodeLimit(nodeConfig, catalog, now);
+    return {
+      state: res.state,
+      reached: res.reached,
+      reason: res.reason,
+      label: res.label,
+      changed: true,
+    };
+  }
+
+  /**
+   * Evaluate node-limit completion against the latest parsed course catalog.
+   *
+   * @param {CourseCatalog|null} catalog
+   * @param {number} [now=Date.now()]
+   * @returns {{ reached: boolean, reason: string|null, state: StudyLimitState|null }}
+   */
+  function evaluateNodeLimitOnProgress(catalog, now = Date.now()) {
+    if (!_state || !_state.active || _state.mode !== 'node' || !catalog) {
+      return { reached: false, reason: null, state: _state };
+    }
+    if (catalog.courseId !== _state.courseId) {
+      return { reached: false, reason: null, state: _state };
+    }
+
+    const targetNode = catalog.byKey.get(_state.nodeKey) || null;
+    if (!targetNode) {
+      return { reached: false, reason: null, state: _state };
+    }
+
+    let dirty = false;
+    const freshLabel = formatTargetNodeLabel(targetNode, _state.nodeLabel);
+    if (freshLabel && freshLabel !== _state.nodeLabel) {
+      _state.nodeLabel = freshLabel;
+      dirty = true;
+    }
+    if (targetNode.type !== _state.nodeType) {
+      _state.nodeType = targetNode.type;
+      dirty = true;
+    }
+
+    // Deferred baseline init when React course data wasn't ready during startCourseMonitor()
+    if (!_state.baselineInitialized) {
+      _state.baselineInitialized = true;
+      _state.targetAlreadyCompletedAtStart = targetNode.completed;
+      _state.wasAtOrBeforeTarget = isCurrentAtOrBeforeTarget(catalog, targetNode);
+      _state.lastTickAt = now;
+      writePersistedState(_state);
+
+      if (targetNode.completed && !_state.wasAtOrBeforeTarget) {
+        return {
+          reached: true,
+          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+          state: _state,
+        };
+      }
+      return { reached: false, reason: null, state: _state };
+    }
+
+    if (isCurrentAtOrBeforeTarget(catalog, targetNode) && !_state.wasAtOrBeforeTarget) {
+      _state.wasAtOrBeforeTarget = true;
+      dirty = true;
+    }
+
+    // Stop Condition 1: target node was unfinished at start and is now 100% completed in React state
+    if (!_state.targetAlreadyCompletedAtStart && targetNode.completed) {
+      return {
+        reached: true,
+        reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+        state: _state,
+      };
+    }
+
+    // Stop Condition 2: we were playing at/before target and platform moved strictly past target
+    // (only when target is genuinely completed or we were replaying an already-completed node)
+    if (_state.wasAtOrBeforeTarget
+        && (targetNode.completed || _state.targetAlreadyCompletedAtStart)
+        && isCurrentStrictlyAfterTarget(catalog, targetNode)) {
+      return {
+        reached: true,
+        reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+        state: _state,
+      };
+    }
+
+    if (dirty || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS * 3) {
+      _state.lastTickAt = now;
+      writePersistedState(_state);
+    }
+
+    return { reached: false, reason: null, state: _state };
+  }
+
+  /**
+   * Evaluate node-limit completion immediately when the active <video> fires `ended`.
+   *
+   * For unfinished targets, requires Baifenwang's React state to confirm real
+   * completion (`studyStatus === 3` or `studyRate >= 98`) before stopping
+   * immediately; otherwise returns `pendingSync: true` so the caller waits for
+   * React state sync instead of falsely stopping on a cache/buffering glitch.
+   *
+   * @param {CourseCatalog|null} catalog
+   * @param {string|null} [endedLessonKey=null]
+   * @returns {{ reached: boolean, pendingSync?: boolean, reason: string|null, state: StudyLimitState|null }}
+   */
+  function evaluateNodeLimitOnVideoEnded(catalog, endedLessonKey = null) {
+    if (!_state || !_state.active || _state.mode !== 'node' || !catalog) {
+      return { reached: false, reason: null, state: _state };
+    }
+    if (catalog.courseId !== _state.courseId) {
+      return { reached: false, reason: null, state: _state };
+    }
+
+    const targetNode = catalog.byKey.get(_state.nodeKey) || null;
+    const endedLesson = (endedLessonKey ? catalog.byKey.get(endedLessonKey) : null) || catalog.currentLesson;
+    if (!targetNode || !endedLesson || endedLesson.type !== 'lesson') {
+      return { reached: false, reason: null, state: _state };
+    }
+
+    const endedConfirmedNearComplete = endedLesson.completed || (endedLesson.studyRate || 0) >= 98;
+
+    if (targetNode.type === 'lesson') {
+      if (endedLesson.key === targetNode.key) {
+        if (_state.targetAlreadyCompletedAtStart || endedConfirmedNearComplete) {
+          return {
+            reached: true,
+            reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+            state: _state,
+          };
+        }
+        // Video ended but Baifenwang progress is still well below 100% — wait for sync check
+        return { reached: false, pendingSync: true, reason: null, state: _state };
+      }
+      return { reached: false, reason: null, state: _state };
+    }
+
+    // Target is a chapter
+    if (endedLesson.chapterKey !== targetNode.key || targetNode.lessons.length === 0) {
+      return { reached: false, reason: null, state: _state };
+    }
+
+    if (!_state.targetAlreadyCompletedAtStart) {
+      // Normal run: if every other lesson in the chapter is already completed,
+      // verify this final unfinished lesson is actually at ~100% before stopping.
+      const allOthersDone = targetNode.lessons.every(
+        (l) => l.key === endedLesson.key || l.completed,
+      );
+      if (allOthersDone) {
+        if (endedConfirmedNearComplete) {
+          return {
+            reached: true,
+            reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+            state: _state,
+          };
+        }
+        return { reached: false, pendingSync: true, reason: null, state: _state };
+      }
+    } else {
+      // Replaying an already-completed chapter: stop after its final lesson finishes.
+      const lastLesson = targetNode.lessons[targetNode.lessons.length - 1];
+      if (lastLesson && endedLesson.key === lastLesson.key) {
+        return {
+          reached: true,
+          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
+          state: _state,
+        };
+      }
+    }
+
+    return { reached: false, reason: null, state: _state };
+  }
+
   /**
    * Clear active and persisted limit state.
    */
@@ -1871,13 +2534,137 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   /**
-   * Synchronously flush active timed run state before page unload.
+   * Synchronously flush active run state before page unload.
    * Only refreshes `lastTickAt` (does NOT credit unverified wall-clock time).
    */
   function flushLimitStateSync() {
     if (!_state || !_state.active) return;
     _state.lastTickAt = Date.now();
     writePersistedState(_state);
+  }
+
+  /**
+   * Build a UI-friendly snapshot for node mode.
+   * @param {boolean} autoCourseEnabled
+   * @param {{
+   *   courseId?: string,
+   *   nodeKey?: string,
+   *   nodeCourseId?: string,
+   *   nodeLabel?: string,
+   *   catalog?: CourseCatalog|null,
+   *   videoProgress?: number,
+   * }|null} nodeContext
+   */
+  function buildNodeLimitSnapshot(autoCourseEnabled, nodeContext) {
+    const courseId = nodeContext?.courseId || '';
+    const nodeKey = nodeContext?.nodeKey || '';
+    const nodeCourseId = nodeContext?.nodeCourseId || '';
+    const nodeLabel = nodeContext?.nodeLabel || '';
+    const catalog = nodeContext?.catalog || null;
+    const videoProgress = nodeContext?.videoProgress || 0;
+
+    if (!nodeKey || (nodeCourseId && courseId && nodeCourseId !== courseId)) {
+      return {
+        mode: 'node',
+        active: false,
+        reached: false,
+        pct: 0,
+        label: '未选择目标节点',
+        detail: '请在上方选择要刷到的章节或课时',
+        canReset: false,
+      };
+    }
+
+    if (!catalog || catalog.flatLessons.length === 0) {
+      return {
+        mode: 'node',
+        active: Boolean(autoCourseEnabled),
+        reached: false,
+        pct: 0,
+        label: nodeLabel ? `停在：${nodeLabel}` : '等待课程目录加载…',
+        detail: autoCourseEnabled ? '课程目录加载后自动监控目标节点' : '开启「自动刷课」后生效',
+        canReset: false,
+      };
+    }
+
+    const targetNode = catalog.byKey.get(nodeKey) || null;
+    if (!targetNode) {
+      return {
+        mode: 'node',
+        active: false,
+        reached: false,
+        pct: 0,
+        label: '目标节点未匹配',
+        detail: '当前课程未找到所选节点，请重新选择',
+        canReset: false,
+      };
+    }
+
+    const targetEndIndex = getTargetEndGlobalIndex(targetNode);
+    const current = catalog.currentLesson;
+    const currentIndex = current ? current.globalIndex : -1;
+    const lessonsUpToTarget = targetEndIndex >= 0 ? catalog.flatLessons.slice(0, targetEndIndex + 1) : [];
+
+    // Count unfinished lessons remaining on the path from current to target (inclusive)
+    let unfinishedRemaining = [];
+    if (currentIndex >= 0 && currentIndex <= targetEndIndex) {
+      if (targetNode.type === 'chapter' && current.chapterKey === targetNode.key) {
+        unfinishedRemaining = targetNode.lessons.filter((l) => !l.completed);
+      } else {
+        unfinishedRemaining = catalog.flatLessons
+          .slice(currentIndex, targetEndIndex + 1)
+          .filter((l) => !l.completed);
+      }
+    }
+
+    const remainMin = unfinishedRemaining.reduce((sum, l) => {
+      const dur = l.duration || 0;
+      const rate = l.studyRate || 0;
+      return sum + Math.round(dur * (1 - rate / 100) / 60);
+    }, 0);
+
+    let pct = 0;
+    if (targetNode.type === 'lesson' && current && current.key === targetNode.key) {
+      pct = Math.min(100, Math.max(Math.round(targetNode.studyRate || 0), Math.round(videoProgress || 0)));
+    } else if (targetNode.type === 'chapter' && current && current.chapterKey === targetNode.key && targetNode.totalLessons > 0) {
+      const vidFrac = current.completed ? 0 : (videoProgress || 0) / 100;
+      pct = Math.min(100, Math.round(((targetNode.completedLessons + vidFrac) / targetNode.totalLessons) * 100));
+    } else if (lessonsUpToTarget.length > 0) {
+      const doneUpToTarget = lessonsUpToTarget.filter((l) => l.completed).length;
+      pct = Math.min(100, Math.round((doneUpToTarget / lessonsUpToTarget.length) * 100));
+    }
+
+    const label = `停在：${formatTargetNodeLabel(targetNode, nodeLabel)}`;
+    const timeHint = remainMin > 0 ? ` · 约 ${remainMin} 分钟` : '';
+    const isAlreadyPassed = targetNode.completed && (currentIndex < 0 || currentIndex > targetEndIndex);
+
+    let detail = '';
+    if (!autoCourseEnabled) {
+      if (isAlreadyPassed) {
+        detail = '目标节点已完成，开启「自动刷课」后将立即停止';
+      } else if (unfinishedRemaining.length > 0) {
+        detail = `距目标还剩 ${unfinishedRemaining.length} 节${timeHint} · 开启「自动刷课」后生效`;
+      } else {
+        detail = '开启「自动刷课」后，播完目标节点即停';
+      }
+    } else if (isAlreadyPassed) {
+      detail = '目标节点已完成，即将停止';
+    } else if (unfinishedRemaining.length > 0) {
+      detail = `距目标还剩 ${unfinishedRemaining.length} 节${timeHint}`;
+    } else {
+      const replayCount = Math.max(1, targetEndIndex - currentIndex + 1);
+      detail = `重播模式 · 距目标还剩 ${replayCount} 节`;
+    }
+
+    return {
+      mode: 'node',
+      active: Boolean(autoCourseEnabled && _state && _state.active && _state.mode === 'node'),
+      reached: false,
+      pct,
+      label,
+      detail,
+      canReset: false,
+    };
   }
 
   /**
@@ -1888,6 +2675,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {number} minutesTarget
    * @param {boolean} autoCourseEnabled
    * @param {string|null} [reachedSummary=null] - Non-null right after auto-stopping on target
+   * @param {Object|null} [nodeContext=null] - Context for 'node' mode
    * @param {string|null} [timerPausedHint=null] - Non-null when duration timer is frozen due to pause/buffer/face modal
    * @returns {{
    *   mode: StudyLimitMode,
@@ -1905,8 +2693,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     minutesTarget,
     autoCourseEnabled,
     reachedSummary = null,
+    nodeContext = null,
     timerPausedHint = null,
   ) {
+    // Backward-compatible: if caller passed timerPausedHint string as 6th arg
+    const resolvedNodeCtx = (nodeContext && typeof nodeContext === 'object') ? nodeContext : null;
+    const resolvedPausedHint = typeof nodeContext === 'string' ? nodeContext : timerPausedHint;
+
     if (reachedSummary) {
       return {
         mode,
@@ -1929,6 +2722,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         detail: '',
         canReset: false,
       };
+    }
+
+    if (mode === 'node') {
+      return buildNodeLimitSnapshot(autoCourseEnabled, resolvedNodeCtx);
     }
 
     const cleanLessons = normalizeLimitValue('lessons', lessonsTarget);
@@ -1967,11 +2764,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const targetSec = _state.target;
     const remainSec = Math.max(0, targetSec - elapsed);
     const pct = Math.min(100, Math.round((elapsed / Math.max(targetSec, 1)) * 100));
-    const label = timerPausedHint
+    const label = resolvedPausedHint
       ? `剩余 ${formatCountdown(remainSec)}（已暂停计时）`
       : `剩余 ${formatCountdown(remainSec)}`;
-    const detail = timerPausedHint
-      ? `${timerPausedHint} · 已有效学习 ${formatCountdown(elapsed)}`
+    const detail = resolvedPausedHint
+      ? `${resolvedPausedHint} · 已有效学习 ${formatCountdown(elapsed)}`
       : `已有效学习 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`;
     return {
       mode,
@@ -7035,6 +7832,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
@@ -7068,11 +7866,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     border: none;
     color: #a6adc8;
     font-size: 10px;
-    padding: 3px 7px;
-    border-radius: 4px;
+    padding: 3px 6px;
+    border-radius: 3px;
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
     line-height: 1.2;
+    white-space: nowrap;
   }
 
   .bfw-limit-seg-btn:hover {
@@ -7085,10 +7884,66 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     font-weight: 600;
   }
 
-  .bfw-limit-config {
+  .bfw-limit-config,
+  .bfw-limit-node-config {
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .bfw-limit-node-quick {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
+  .bfw-limit-quick-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .bfw-limit-quick-btn:disabled:hover {
+    background: #313244;
+    color: #bac2de;
+  }
+
+  .bfw-limit-node-select {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 11px;
+    line-height: 1.3;
+    outline: none;
+    cursor: pointer;
+    text-overflow: ellipsis;
+  }
+
+  .bfw-limit-node-select:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-limit-node-select optgroup {
+    background: #1e1e2e;
+    color: #89b4fa;
+    font-weight: 600;
+  }
+
+  .bfw-limit-node-select option {
+    background: #181825;
+    color: #cdd6f4;
+    font-weight: 400;
+  }
+
+  .bfw-limit-node-hint {
+    font-size: 10px;
+    color: #7f849c;
+    line-height: 1.3;
   }
 
   .bfw-limit-input-row {
@@ -7228,6 +8083,208 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   .bfw-limit-detail {
     font-size: 10px;
     color: #a6adc8;
+  }
+
+  /* ================================================================
+   * Remote Monitor & Push Notifications (远程监控与推送)
+   * ================================================================ */
+
+  .bfw-remote-box {
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bfw-remote-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-remote-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    cursor: pointer;
+    flex: 1;
+  }
+
+  .bfw-remote-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-remote-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #89b4fa;
+  }
+
+  .bfw-remote-badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: #313244;
+    color: #a6adc8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 110px;
+  }
+
+  .bfw-remote-badge.is-ok {
+    background: rgba(166, 227, 161, 0.16);
+    color: #a6e3a1;
+  }
+
+  .bfw-remote-badge.is-direct {
+    background: rgba(137, 180, 250, 0.16);
+    color: #89b4fa;
+  }
+
+  .bfw-remote-badge.is-error {
+    background: rgba(243, 139, 168, 0.16);
+    color: #f38ba8;
+  }
+
+  .bfw-remote-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .bfw-remote-expand-btn {
+    background: transparent;
+    border: none;
+    color: #a6adc8;
+    cursor: pointer;
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.15s, color 0.15s;
+  }
+
+  .bfw-remote-expand-btn:hover {
+    color: #cdd6f4;
+  }
+
+  .bfw-remote-box.expanded .bfw-remote-expand-btn {
+    transform: rotate(180deg);
+  }
+
+  .bfw-remote-body {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 6px;
+    border-top: 1px dashed #313244;
+  }
+
+  .bfw-remote-box.expanded .bfw-remote-body {
+    display: flex;
+  }
+
+  .bfw-remote-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .bfw-remote-field label {
+    font-size: 10px;
+    color: #a6adc8;
+  }
+
+  .bfw-remote-input,
+  .bfw-remote-select {
+    width: 100%;
+    padding: 5px 7px;
+    border-radius: 4px;
+    border: 1px solid #45475a;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 11px;
+    outline: none;
+    box-sizing: border-box;
+  }
+
+  .bfw-remote-input:focus,
+  .bfw-remote-select:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-remote-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .bfw-remote-checks {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 8px;
+    padding: 4px 0 2px;
+  }
+
+  .bfw-remote-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    color: #bac2de;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .bfw-remote-check input {
+    accent-color: #89b4fa;
+    margin: 0;
+  }
+
+  .bfw-remote-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .bfw-remote-actions .bfw-btn {
+    flex: 1;
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+
+  .bfw-remote-actions .bfw-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .bfw-remote-feedback {
+    font-size: 10px;
+    min-height: 14px;
+    color: #a6adc8;
+    line-height: 1.3;
+  }
+
+  .bfw-remote-feedback.ok {
+    color: #a6e3a1;
+  }
+
+  .bfw-remote-feedback.error {
+    color: #f38ba8;
   }
 `;
 
@@ -7689,6 +8746,722 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       img.src = dataUrl;
     });
   }
+
+  /**
+   * @file Remote monitoring & push notification client for baifenwang-auto-study.
+   *
+   * Capabilities:
+   *   1. Periodic heartbeat upload to the Cloudflare Worker (/api/v1/monitor/heartbeat),
+   *      powering the mobile status dashboard (/monitor) and Cron-based offline alerts.
+   *   2. Multi-channel push notifications (Bark, Telegram, Feishu, DingTalk, WeCom,
+   *      ServerChan, Custom Webhook) relayed through the Worker (CORS-free) with
+   *      direct-fetch fallback when no Worker URL is configured.
+   *   3. Alert triggers with per-event toggles and anti-spam cooldowns:
+   *      - Study limit / target node reached
+   *      - Face verification retry exhaustion / manual intervention needed
+   *      - Video stuck / silent stall (no currentTime progress) / offline
+   *      - Per-lesson completion and periodic progress reports
+   */
+
+
+  const VALID_CHANNELS = ['none', 'bark', 'telegram', 'feishu', 'dingtalk', 'wecom', 'serverchan', 'webhook'];
+
+  /** @type {boolean} Whether the remote monitor lifecycle is running */
+  let started = false;
+
+  /** @type {number} Heartbeat timeout handle */
+  let heartbeatTimer = 0;
+
+  /** @type {number} Periodic progress report interval handle */
+  let reportTimer = 0;
+
+  /** @type {number} Timestamp of last sent heartbeat */
+  let lastHeartbeatSentAt = 0;
+
+  /** @type {number} Last time periodic progress report was sent */
+  let lastReportSentAt = 0;
+
+  /** @type {Map<string, number>} Cooldown map per alert event key */
+  const lastEventSentAt = new Map();
+
+  /** @type {string[]} Ring buffer of recent panel log lines */
+  const recentLogs = [];
+
+  /** @type {Array<(status: { state: string, text: string, lastOkAt: number }) => void>} */
+  const statusListeners = [];
+
+  /** Connection status shown in panel UI */
+  let connectionStatus = {
+    state: 'idle', // 'idle' | 'ok' | 'direct' | 'error'
+    text: '未开启',
+    lastOkAt: 0,
+  };
+
+  /** Latest runtime snapshot populated by course-processor / builder */
+  const snapshot = {
+    courseId: '',
+    courseName: '',
+    currentChapter: '',
+    currentLesson: '',
+    completedLessons: 0,
+    totalLessons: 0,
+    curChapDone: 0,
+    curChapLessons: 0,
+    remainingMinutes: 0,
+    videoProgress: 0,
+    videoPaused: true,
+    statusText: '',
+    limitSnapshot: null,
+  };
+
+  /** Video silent-stall detector state */
+  let lastObservedVideoTime = -1;
+  let lastVideoProgressAt = 0;
+  let stallAlertFiredForCurrentStall = false;
+
+  // ---------------------------------------------------------------------------
+  // Identity & config helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Return a stable per-browser device ID persisted in localStorage.
+   * @returns {string}
+   */
+  function getRemoteDeviceId() {
+    try {
+      const existing = localStorage.getItem(REMOTE_DEVICE_ID_KEY);
+      if (existing && existing.trim()) return existing.trim();
+      const generated = `dev-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem(REMOTE_DEVICE_ID_KEY, generated);
+      return generated;
+    } catch {
+      return 'dev-browser';
+    }
+  }
+
+  /**
+   * Return the human-readable device name (user-configured or fallback deviceId).
+   * @returns {string}
+   */
+  function getRemoteDeviceName() {
+    const custom = String(getSetting('remoteDeviceName', '') || '').trim();
+    return custom || getRemoteDeviceId();
+  }
+
+  /**
+   * Normalize a Cloudflare Worker base URL (strips trailing slashes).
+   * @param {string} raw
+   * @returns {string}
+   */
+  function normalizeWorkerEndpoint(raw) {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    if (!/^https?:\/\//i.test(trimmed)) return '';
+    return trimmed;
+  }
+
+  /**
+   * Build the mobile dashboard URL for the configured Worker endpoint.
+   * @returns {string}
+   */
+  function getRemoteDashboardUrl() {
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    if (!endpoint) return '';
+    const token = String(getSetting('remoteToken', '') || '').trim();
+    return token
+      ? `${endpoint}/monitor?token=${encodeURIComponent(token)}`
+      : `${endpoint}/monitor`;
+  }
+
+  function getNotifyConfig() {
+    const channel = String(getSetting('remoteNotifyChannel', 'none') || 'none').trim().toLowerCase();
+    return {
+      channel: VALID_CHANNELS.includes(channel) ? channel : 'none',
+      url: String(getSetting('remoteNotifyUrl', '') || '').trim(),
+      extra: String(getSetting('remoteNotifyExtra', '') || '').trim(),
+    };
+  }
+
+  function setConnectionStatus(state, text, okNow = false) {
+    connectionStatus = {
+      state,
+      text,
+      lastOkAt: okNow ? Date.now() : connectionStatus.lastOkAt,
+    };
+    for (const fn of statusListeners) {
+      try { fn(connectionStatus); } catch { /* noop */ }
+    }
+  }
+
+  function onRemoteStatusChange(fn) {
+    statusListeners.push(fn);
+    try { fn(connectionStatus); } catch { /* noop */ }
+    return () => {
+      const idx = statusListeners.indexOf(fn);
+      if (idx >= 0) statusListeners.splice(idx, 1);
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // State updates from other modules
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Record a UI log line into the ring buffer sent with heartbeats.
+   * @param {string} line
+   */
+  function recordMonitorLog(line) {
+    if (!line) return;
+    const now = new Date();
+    const ts = now.toTimeString().slice(0, 8);
+    recentLogs.push(`[${ts}] ${String(line).slice(0, 180)}`);
+    while (recentLogs.length > REMOTE_MONITOR_CONFIG.MAX_LOG_LINES) {
+      recentLogs.shift();
+    }
+  }
+
+  /**
+   * Update the status text shown on the remote dashboard.
+   * @param {string} text
+   */
+  function updateMonitorStatusText(text) {
+    snapshot.statusText = String(text || '').slice(0, 160);
+  }
+
+  /**
+   * Merge latest course/video/limit progress into the monitor snapshot.
+   * @param {Object} partial
+   */
+  function updateMonitorSnapshot(partial) {
+    if (!partial || typeof partial !== 'object') return;
+    Object.assign(snapshot, partial);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Network helpers (Worker relay + direct fallback)
+  // ---------------------------------------------------------------------------
+
+  async function fetchWithTimeout(url, options = {}) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(() => controller.abort(), REMOTE_MONITOR_CONFIG.REQUEST_TIMEOUT_MS)
+      : 0;
+
+    try {
+      return await fetch(url, {
+        ...options,
+        signal: controller ? controller.signal : undefined,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function buildWorkerHeaders() {
+    const headers = { 'Content-Type': 'application/json' };
+    const token = String(getSetting('remoteToken', '') || '').trim();
+    if (token) headers['X-Monitor-Token'] = token;
+    return headers;
+  }
+
+  /**
+   * Attempt a direct browser push when no Worker endpoint is configured.
+   * Works for CORS-friendly endpoints (Bark, Telegram, CORS-enabled custom webhooks).
+   */
+  async function sendDirectNotification(notifyCfg, payload) {
+    const { channel, url, extra } = notifyCfg;
+    if (!channel || channel === 'none') {
+      return { ok: false, message: '未选择推送渠道' };
+    }
+    if (!url) {
+      return { ok: false, message: '请填写推送地址或 Token' };
+    }
+
+    try {
+      if (channel === 'bark') {
+        const cleanUrl = url.replace(/\/+$/, '');
+        const res = await fetchWithTimeout(cleanUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: payload.title,
+            body: payload.body,
+            group: '百分网刷课',
+          }),
+        });
+        return res.ok
+          ? { ok: true, message: 'Bark 直连推送成功' }
+          : { ok: false, message: `Bark 返回 HTTP ${res.status}` };
+      }
+
+      if (channel === 'telegram') {
+        if (!extra) return { ok: false, message: '请填写 Telegram Chat ID' };
+        const apiUrl = /^https?:\/\//i.test(url)
+          ? `${url.replace(/\/+$/, '')}/sendMessage`
+          : `https://api.telegram.org/bot${encodeURIComponent(url)}/sendMessage`;
+        const res = await fetchWithTimeout(apiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: extra,
+            text: `${payload.title}\n${payload.body}`,
+            disable_web_page_preview: true,
+          }),
+        });
+        return res.ok
+          ? { ok: true, message: 'Telegram 推送成功' }
+          : { ok: false, message: `Telegram 返回 HTTP ${res.status}` };
+      }
+
+      if (channel === 'webhook') {
+        const res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: 'baifenwang-auto-study',
+            ...payload,
+            timestamp: new Date().toISOString(),
+          }),
+        });
+        return res.ok
+          ? { ok: true, message: 'Webhook 推送成功' }
+          : { ok: false, message: `Webhook 返回 HTTP ${res.status}` };
+      }
+
+      return {
+        ok: false,
+        message: `${channel} 渠道受浏览器跨域限制，请填写 Cloudflare Worker 地址中转`,
+      };
+    } catch (e) {
+      const msg = e?.name === 'AbortError'
+        ? '请求超时'
+        : '直连失败（可能受浏览器 CORS 限制，建议填写 Cloudflare Worker 地址中转）';
+      return { ok: false, message: msg };
+    }
+  }
+
+  /**
+   * Send an alert/notification via Worker relay (preferred) or direct fetch.
+   *
+   * @param {string} event - 'limit_reached'|'face_failure'|'video_stuck'|'lesson_done'|'progress_report'|'test'
+   * @param {{ level?: 'info'|'success'|'warn'|'error', title: string, body: string, data?: Object, force?: boolean }} opts
+   * @returns {Promise<{ ok: boolean, message: string }>}
+   */
+  async function sendRemoteAlert(event, opts) {
+    const force = Boolean(opts?.force);
+    if (!force && !getSetting('remoteMonitorEnabled', false)) {
+      return { ok: false, message: '远程监控未开启' };
+    }
+
+    // Cooldown guard (skipped for test & limit_reached)
+    if (!force && event !== 'limit_reached' && event !== 'lesson_done') {
+      const prev = lastEventSentAt.get(event) || 0;
+      if (Date.now() - prev < REMOTE_MONITOR_CONFIG.EVENT_COOLDOWN_MS) {
+        debug(`RemoteMonitor: suppressing "${event}" (cooldown active)`);
+        return { ok: false, message: '冷却中已跳过' };
+      }
+    }
+
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    const notifyConfig = getNotifyConfig();
+    const payload = {
+      deviceId: getRemoteDeviceId(),
+      deviceName: getRemoteDeviceName(),
+      event,
+      level: opts?.level || 'info',
+      title: opts?.title || '百分网刷课提醒',
+      body: opts?.body || '',
+      data: opts?.data || {},
+      notifyConfig,
+    };
+
+    if (!endpoint) {
+      const directRes = await sendDirectNotification(notifyConfig, payload);
+      if (directRes.ok) {
+        lastEventSentAt.set(event, Date.now());
+        setConnectionStatus('direct', '直连推送正常', true);
+      } else if (!force) {
+        warn(`RemoteMonitor: direct alert "${event}" failed: ${directRes.message}`);
+      }
+      return directRes;
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${endpoint}/api/v1/monitor/notify`, {
+        method: 'POST',
+        headers: buildWorkerHeaders(),
+        body: JSON.stringify(payload),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        setConnectionStatus('error', '密钥错误 (401)');
+        return { ok: false, message: 'Worker 认证失败（401），请检查访问密钥 Token' };
+      }
+      if (res.ok && data.ok !== false) {
+        lastEventSentAt.set(event, Date.now());
+        setConnectionStatus('ok', 'Worker 已连接', true);
+        return { ok: true, message: `推送成功 (${data.delivery?.channel || notifyConfig.channel})` };
+      }
+
+      const errMsg = data.delivery?.error || data.message || `HTTP ${res.status}`;
+      warn(`RemoteMonitor: worker relay failed for "${event}": ${errMsg}`);
+      return { ok: false, message: `推送失败：${errMsg}` };
+    } catch (e) {
+      const msg = e?.name === 'AbortError' ? '连接 Worker 超时' : `连接 Worker 失败: ${e?.message || e}`;
+      setConnectionStatus('error', '连接失败');
+      warn(`RemoteMonitor: ${msg}`);
+      return { ok: false, message: msg };
+    }
+  }
+
+  /**
+   * Upload current status heartbeat to Cloudflare Worker.
+   * @param {boolean} [force=false]
+   * @returns {Promise<boolean>}
+   */
+  async function sendHeartbeat(force = false, bypassEnabled = false) {
+    if (!bypassEnabled && !getSetting('remoteMonitorEnabled', false)) return false;
+
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    if (!endpoint) {
+      const cfg = getNotifyConfig();
+      if (cfg.channel !== 'none' && cfg.url) {
+        setConnectionStatus('direct', '直连推送模式（无看板/离线告警）');
+      } else {
+        setConnectionStatus('idle', '请配置 Worker 或推送渠道');
+      }
+      return false;
+    }
+
+    const now = Date.now();
+    if (!force && now - lastHeartbeatSentAt < REMOTE_MONITOR_CONFIG.HEARTBEAT_MIN_GAP_MS) {
+      return false;
+    }
+    lastHeartbeatSentAt = now;
+
+    const body = {
+      deviceId: getRemoteDeviceId(),
+      deviceName: getRemoteDeviceName(),
+      courseId: snapshot.courseId,
+      courseName: snapshot.courseName,
+      currentChapter: snapshot.currentChapter,
+      currentLesson: snapshot.currentLesson,
+      completedLessons: snapshot.completedLessons,
+      totalLessons: snapshot.totalLessons,
+      curChapDone: snapshot.curChapDone,
+      curChapLessons: snapshot.curChapLessons,
+      remainingMinutes: snapshot.remainingMinutes,
+      videoProgress: snapshot.videoProgress,
+      videoPaused: snapshot.videoPaused,
+      autoCourse: getSetting('autoCourse', false),
+      faceAutoClick: getSetting('faceAutoClick', true),
+      statusText: snapshot.statusText,
+      limitSnapshot: snapshot.limitSnapshot,
+      offlineAlertEnabled: getSetting('remoteAlertVideoStuck', true),
+      offlineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
+      notifyConfig: getNotifyConfig(),
+      recentLogs: recentLogs.slice(-20),
+    };
+
+    try {
+      const res = await fetchWithTimeout(`${endpoint}/api/v1/monitor/heartbeat`, {
+        method: 'POST',
+        headers: buildWorkerHeaders(),
+        body: JSON.stringify(body),
+      });
+
+      if (res.status === 401) {
+        setConnectionStatus('error', '密钥错误 (401)');
+        return false;
+      }
+      if (!res.ok) {
+        setConnectionStatus('error', `心跳失败 (${res.status})`);
+        return false;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      setConnectionStatus(
+        'ok',
+        data.kvEnabled === false ? 'Worker 已连 (未绑KV)' : 'Worker 在线同步中',
+        true,
+      );
+      return true;
+    } catch (e) {
+      debug('RemoteMonitor: heartbeat failed:', e?.message || e);
+      setConnectionStatus('error', 'Worker 连接失败');
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Domain-specific alert helpers
+  // ---------------------------------------------------------------------------
+
+  function buildProgressSummaryLines(extraLines = []) {
+    const lines = [
+      `设备：${getRemoteDeviceName()}`,
+      snapshot.courseName ? `课程：${snapshot.courseName}` : '',
+      snapshot.currentLesson
+        ? `当前：${snapshot.currentLesson}${snapshot.currentChapter ? `（${snapshot.currentChapter}）` : ''}`
+        : '',
+      snapshot.totalLessons > 0
+        ? `总进度：${snapshot.completedLessons}/${snapshot.totalLessons} 节${snapshot.remainingMinutes > 0 ? `（预计剩余 ${snapshot.remainingMinutes} 分钟）` : ''}`
+        : '',
+      ...extraLines,
+    ];
+    return lines.filter(Boolean).join('\n');
+  }
+
+  /**
+   * Notify when study limit (lessons / minutes / target chapter or lesson node) is reached.
+   * @param {string} reasonText
+   */
+  function notifyLimitReached(reasonText) {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertLimitReached', true)) return;
+
+    sendRemoteAlert('limit_reached', {
+      level: 'success',
+      title: `🎯 刷课达标已停止 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `停止原因：${reasonText}`,
+        '已自动暂停视频并关闭自动刷课与人脸验证。',
+      ]),
+      data: { reason: reasonText },
+    });
+  }
+
+  /**
+   * Notify when face verification retries exhaust or require manual intervention.
+   * @param {string} detailText
+   */
+  function notifyFaceFailure(detailText) {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertFaceFailure', true)) return;
+
+    sendRemoteAlert('face_failure', {
+      level: 'error',
+      title: `🚨 人脸验证异常需处理 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `异常详情：${detailText}`,
+        '请尽快检查页面并手动完成验证或切换真实摄像头。',
+      ]),
+      data: { detail: detailText },
+    });
+  }
+
+  /**
+   * Notify when video playback stalls or auto-resume fails.
+   * @param {string} detailText
+   */
+  function notifyVideoStuck(detailText) {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertVideoStuck', true)) return;
+
+    sendRemoteAlert('video_stuck', {
+      level: 'warn',
+      title: `⚠️ 视频播放异常/卡住 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `异常详情：${detailText}`,
+        `当前视频进度：${snapshot.videoProgress}%${snapshot.videoPaused ? '（已暂停）' : ''}`,
+      ]),
+      data: { detail: detailText, videoProgress: snapshot.videoProgress },
+    });
+  }
+
+  /**
+   * Notify when a single lesson finishes playing.
+   * @param {string} lessonName
+   * @param {string} [limitText='']
+   */
+  function notifyLessonCompleted(lessonName, limitText = '') {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    sendHeartbeat(true);
+    if (!getSetting('remoteAlertLessonDone', true)) return;
+
+    sendRemoteAlert('lesson_done', {
+      level: 'info',
+      title: `✅ 已完成一节课 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        lessonName ? `刚完成：${lessonName}` : '',
+        limitText ? `限额进度：${limitText}` : '',
+      ]),
+      data: { lessonName },
+    });
+  }
+
+  /**
+   * Send periodic progress summary report.
+   */
+  function sendPeriodicProgressReport() {
+    if (!getSetting('remoteMonitorEnabled', false)) return;
+    if (!getSetting('autoCourse', false)) return;
+    const intervalMin = Number(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN)) || 0;
+    if (intervalMin <= 0) return;
+
+    const now = Date.now();
+    if (now - lastReportSentAt < intervalMin * 60 * 1000 - 15000) return;
+    lastReportSentAt = now;
+
+    const limitLine = snapshot.limitSnapshot && snapshot.limitSnapshot.mode !== 'none'
+      ? `当前限额：${snapshot.limitSnapshot.label}（${snapshot.limitSnapshot.detail}）`
+      : '';
+
+    sendRemoteAlert('progress_report', {
+      level: 'info',
+      title: `📊 定时进度汇报 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        `视频播放：${snapshot.videoProgress}%${snapshot.videoPaused ? '（暂停）' : '（播放中）'}`,
+        limitLine,
+      ]),
+    });
+  }
+
+  /**
+   * Check whether video playback has silently stalled (currentTime unchanged for STUCK_NO_PROGRESS_S).
+   * Called periodically from course-processor's pushProgress().
+   *
+   * @param {{ currentTime: number, duration: number, paused: boolean, ended: boolean }} videoInfo
+   * @param {number} [now=Date.now()]
+   */
+  function checkVideoStall(videoInfo, now = Date.now()) {
+    if (!getSetting('autoCourse', false) || !videoInfo || videoInfo.duration <= 0 || videoInfo.ended) {
+      lastObservedVideoTime = -1;
+      lastVideoProgressAt = 0;
+      stallAlertFiredForCurrentStall = false;
+      return;
+    }
+
+    const curTime = Number(videoInfo.currentTime) || 0;
+    if (lastObservedVideoTime < 0 || Math.abs(curTime - lastObservedVideoTime) >= 0.5) {
+      lastObservedVideoTime = curTime;
+      lastVideoProgressAt = now;
+      stallAlertFiredForCurrentStall = false;
+      return;
+    }
+
+    const stalledSec = (now - lastVideoProgressAt) / 1000;
+    if (!stallAlertFiredForCurrentStall && stalledSec >= REMOTE_MONITOR_CONFIG.STUCK_NO_PROGRESS_S) {
+      stallAlertFiredForCurrentStall = true;
+      const min = Math.round(stalledSec / 60);
+      notifyVideoStuck(`视频画面已连续 ${min} 分钟无进度推进（可能缓冲卡死、被弹窗阻断或需登录）`);
+    }
+  }
+
+  /**
+   * Send a test notification (and test Worker heartbeat if endpoint is configured).
+   * @returns {Promise<{ ok: boolean, message: string }>}
+   */
+  async function sendTestNotification() {
+    const endpoint = normalizeWorkerEndpoint(getSetting('remoteEndpoint', ''));
+    const notifyCfg = getNotifyConfig();
+
+    // If Worker is configured, test heartbeat too even if channel is 'none'
+    if (endpoint && notifyCfg.channel === 'none') {
+      const hbOk = await sendHeartbeat(true, true);
+      return hbOk
+        ? { ok: true, message: 'Worker 心跳连通成功（未配置推送渠道）' }
+        : { ok: false, message: 'Worker 连接失败，请检查地址和密钥' };
+    }
+
+    if (endpoint) {
+      await sendHeartbeat(true, true);
+    }
+
+    return sendRemoteAlert('test', {
+      level: 'info',
+      force: true,
+      title: `🔔 测试推送 — ${getRemoteDeviceName()}`,
+      body: buildProgressSummaryLines([
+        '这是一条来自「百分网自动刷课助手」的远程监控测试消息。',
+        endpoint ? `监控看板：${endpoint}/monitor` : '当前为直连推送模式（未配置 Worker 中继）',
+      ]),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle timers
+  // ---------------------------------------------------------------------------
+
+  function scheduleNextHeartbeat() {
+    clearTimeout(heartbeatTimer);
+    heartbeatTimer = 0;
+    if (!started || !getSetting('remoteMonitorEnabled', false)) return;
+
+    heartbeatTimer = setTimeout(async () => {
+      await sendHeartbeat(false);
+      scheduleNextHeartbeat();
+    }, REMOTE_MONITOR_CONFIG.HEARTBEAT_INTERVAL_MS);
+  }
+
+  function restartReportTimer() {
+    clearInterval(reportTimer);
+    reportTimer = 0;
+    if (!started || !getSetting('remoteMonitorEnabled', false)) return;
+
+    const intervalMin = Number(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN)) || 0;
+    if (intervalMin <= 0) return;
+
+    if (!lastReportSentAt) lastReportSentAt = Date.now();
+    // Poll every 30s so interval changes take effect promptly
+    reportTimer = setInterval(sendPeriodicProgressReport, 30 * 1000);
+  }
+
+  /**
+   * Start the remote monitoring lifecycle (idempotent).
+   */
+  function startRemoteMonitor() {
+    if (started) return;
+    started = true;
+
+    if (getSetting('remoteMonitorEnabled', false)) {
+      info('RemoteMonitor: started');
+      sendHeartbeat(true);
+      scheduleNextHeartbeat();
+      restartReportTimer();
+    } else {
+      setConnectionStatus('idle', '未开启');
+    }
+  }
+
+  // React to setting changes dynamically
+  function onRemoteConfigChange() {
+    if (!getSetting('remoteMonitorEnabled', false)) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = 0;
+      clearInterval(reportTimer);
+      reportTimer = 0;
+      setConnectionStatus('idle', '未开启');
+      return;
+    }
+
+    if (!started) started = true;
+    sendHeartbeat(true);
+    scheduleNextHeartbeat();
+    restartReportTimer();
+  }
+
+  onChange('remoteMonitorEnabled', onRemoteConfigChange);
+  onChange('remoteEndpoint', onRemoteConfigChange);
+  onChange('remoteToken', onRemoteConfigChange);
+  onChange('remoteDeviceName', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteNotifyChannel', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteNotifyUrl', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteNotifyExtra', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteOfflineThresholdMin', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteAlertVideoStuck', () => { if (getSetting('remoteMonitorEnabled', false)) sendHeartbeat(true); });
+  onChange('remoteReportIntervalMin', restartReportTimer);
+  onChange('autoCourse', () => {
+    if (getSetting('remoteMonitorEnabled', false)) {
+      lastReportSentAt = Date.now();
+      sendHeartbeat(true);
+      restartReportTimer();
+    }
+  });
 
   /**
    * @file Face preview & test modal — lets the user preview post-mutation output,
@@ -8593,23 +10366,48 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     });
 
-    // ---- Study limit controls (none / lessons / minutes) ----
+    // ---- Study limit controls (none / lessons / minutes / node) ----
     bindStudyLimit(panel);
+
+    // ---- Remote monitoring & push notifications ----
+    bindRemoteMonitor(panel);
   }
 
   /**
-   * Bind study limit mode selector, numeric input, quick presets, and reset button.
+   * Bind study limit mode selector, numeric input, quick presets, node picker, and reset button.
    * @param {HTMLElement} panel
    */
   function bindStudyLimit(panel) {
     const segBtns = panel.querySelectorAll('.bfw-limit-seg-btn');
     const configEl = panel.querySelector('#bfw-limit-config');
+    const nodeConfigEl = panel.querySelector('#bfw-limit-node-config');
+    const nodeSelectEl = panel.querySelector('#bfw-limit-node-select');
+    const quickBtns = panel.querySelectorAll('.bfw-limit-quick-btn');
     const inputEl = panel.querySelector('#bfw-limit-value');
     const unitEl = panel.querySelector('#bfw-limit-unit');
     const presetsEl = panel.querySelector('#bfw-limit-presets');
     const resetBtn = panel.querySelector('#bfw-limit-reset');
 
     if (!segBtns.length || !configEl || !inputEl || !unitEl || !presetsEl) return;
+
+    function applySelectedNode(nodeKey) {
+      if (!nodeKey) {
+        setSetting('studyLimitNodeCourseId', '');
+        setSetting('studyLimitNodeLabel', '');
+        setSetting('studyLimitNodeKey', '');
+        return;
+      }
+
+      const catalog = getLatestCourseCatalog();
+      const targetNode = catalog?.byKey?.get(nodeKey) || null;
+      const courseId = catalog?.courseId || '';
+      const label = targetNode ? formatTargetNodeLabel(targetNode) : getSetting('studyLimitNodeLabel', '');
+
+      // Persist courseId & label before nodeKey so studyLimitNodeKey listeners see fresh metadata
+      setSetting('studyLimitNodeCourseId', courseId);
+      setSetting('studyLimitNodeLabel', label);
+      setSetting('studyLimitNodeKey', nodeKey);
+    }
 
     function renderLimitControls() {
       const mode = getSetting('studyLimitMode', 'none');
@@ -8619,9 +10417,18 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
       if (mode === 'none') {
         configEl.style.display = 'none';
+        if (nodeConfigEl) nodeConfigEl.style.display = 'none';
         return;
       }
 
+      if (mode === 'node') {
+        configEl.style.display = 'none';
+        if (nodeConfigEl) nodeConfigEl.style.display = '';
+        syncStudyLimitNodeSelection();
+        return;
+      }
+
+      if (nodeConfigEl) nodeConfigEl.style.display = 'none';
       configEl.style.display = '';
       const isLessons = mode === 'lessons';
       const currentVal = normalizeLimitValue(
@@ -8663,8 +10470,40 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     segBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.dataset.limitMode;
-        if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes') {
+        if (nextMode === 'none' || nextMode === 'lessons' || nextMode === 'minutes' || nextMode === 'node') {
           setSetting('studyLimitMode', nextMode);
+        }
+      });
+    });
+
+    if (nodeSelectEl) {
+      nodeSelectEl.addEventListener('change', () => {
+        applySelectedNode(nodeSelectEl.value);
+      });
+      nodeSelectEl.addEventListener('blur', () => {
+        flushPendingNodeSelectRefresh();
+      });
+    }
+
+    quickBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const catalog = getLatestCourseCatalog();
+        if (!catalog) return;
+        const curLesson = catalog.currentLesson;
+        const curChapter = catalog.currentChapter;
+        const kind = btn.dataset.quickNode;
+
+        let targetKey = '';
+        if (kind === 'current-lesson' && curLesson) {
+          targetKey = curLesson.key;
+        } else if (kind === 'current-chapter' && curChapter) {
+          targetKey = curChapter.key;
+        } else if (kind === 'next-lesson' && curLesson && curLesson.globalIndex + 1 < catalog.flatLessons.length) {
+          targetKey = catalog.flatLessons[curLesson.globalIndex + 1].key;
+        }
+
+        if (targetKey) {
+          applySelectedNode(targetKey);
         }
       });
     });
@@ -8688,8 +10527,277 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     onChange('studyLimitMode', renderLimitControls);
     onChange('studyLimitLessons', renderLimitControls);
     onChange('studyLimitMinutes', renderLimitControls);
+    onChange('studyLimitNodeKey', renderLimitControls);
+    onChange('studyLimitNodeCourseId', renderLimitControls);
 
     renderLimitControls();
+  }
+
+  const REMOTE_CHANNEL_UI = {
+    bark: {
+      urlLabel: 'Bark 推送地址',
+      urlPlaceholder: 'https://api.day.app/你的DeviceKey',
+    },
+    telegram: {
+      urlLabel: 'Telegram Bot Token（或反代地址）',
+      urlPlaceholder: '123456:ABC-DEF...',
+      extraLabel: 'Telegram Chat ID',
+      extraPlaceholder: '接收消息的 Chat ID',
+    },
+    feishu: {
+      urlLabel: '飞书 Webhook 地址',
+      urlPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...',
+      extraLabel: '签名校验 Secret（可选）',
+      extraPlaceholder: '未开启签名校验可留空',
+    },
+    dingtalk: {
+      urlLabel: '钉钉 Webhook 地址',
+      urlPlaceholder: 'https://oapi.dingtalk.com/robot/send?access_token=...',
+      extraLabel: '加签 Secret（可选）',
+      extraPlaceholder: 'SEC...（未开启加签可留空）',
+    },
+    wecom: {
+      urlLabel: '企业微信 Webhook 地址',
+      urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
+    },
+    serverchan: {
+      urlLabel: 'Server酱 SendKey（或完整 URL）',
+      urlPlaceholder: 'SCT...',
+    },
+    webhook: {
+      urlLabel: '自定义 Webhook URL（JSON POST）',
+      urlPlaceholder: 'https://example.com/webhook',
+    },
+  };
+
+  /**
+   * Bind remote monitoring & push notification settings card in the panel.
+   * @param {HTMLElement} panel
+   */
+  function bindRemoteMonitor(panel) {
+    const box = panel.querySelector('#bfw-remote-box');
+    const headerToggle = panel.querySelector('#bfw-remote-header-toggle');
+    const expandBtn = panel.querySelector('#bfw-remote-expand-btn');
+    const masterToggle = panel.querySelector('#bfw-toggle-remote-monitor');
+    const badgeEl = panel.querySelector('#bfw-remote-badge');
+    const endpointEl = panel.querySelector('#bfw-remote-endpoint');
+    const tokenEl = panel.querySelector('#bfw-remote-token');
+    const deviceNameEl = panel.querySelector('#bfw-remote-device-name');
+    const channelEl = panel.querySelector('#bfw-remote-channel');
+    const urlField = panel.querySelector('#bfw-remote-url-field');
+    const urlLabel = panel.querySelector('#bfw-remote-url-label');
+    const urlInput = panel.querySelector('#bfw-remote-notify-url');
+    const extraField = panel.querySelector('#bfw-remote-extra-field');
+    const extraLabel = panel.querySelector('#bfw-remote-extra-label');
+    const extraInput = panel.querySelector('#bfw-remote-notify-extra');
+    const alertLimitEl = panel.querySelector('#bfw-remote-alert-limit');
+    const alertFaceEl = panel.querySelector('#bfw-remote-alert-face');
+    const alertStuckEl = panel.querySelector('#bfw-remote-alert-stuck');
+    const alertLessonEl = panel.querySelector('#bfw-remote-alert-lesson');
+    const reportMinEl = panel.querySelector('#bfw-remote-report-min');
+    const offlineMinEl = panel.querySelector('#bfw-remote-offline-min');
+    const testBtn = panel.querySelector('#bfw-btn-remote-test');
+    const dashboardBtn = panel.querySelector('#bfw-btn-remote-dashboard');
+    const feedbackEl = panel.querySelector('#bfw-remote-feedback');
+
+    if (!box || !masterToggle || !channelEl) return;
+
+    function setFeedback(text, kind = '') {
+      if (!feedbackEl) return;
+      feedbackEl.textContent = text;
+      feedbackEl.className = `bfw-remote-feedback${kind ? ` ${kind}` : ''}`;
+    }
+
+    function renderChannelFields() {
+      const ch = getSetting('remoteNotifyChannel', 'none');
+      channelEl.value = ch;
+      const meta = REMOTE_CHANNEL_UI[ch];
+
+      if (urlField && urlLabel && urlInput) {
+        if (meta) {
+          urlField.style.display = '';
+          urlLabel.textContent = meta.urlLabel;
+          urlInput.placeholder = meta.urlPlaceholder;
+        } else {
+          urlField.style.display = 'none';
+        }
+      }
+
+      if (extraField && extraLabel && extraInput) {
+        if (meta?.extraLabel) {
+          extraField.style.display = '';
+          extraLabel.textContent = meta.extraLabel;
+          extraInput.placeholder = meta.extraPlaceholder || '';
+        } else {
+          extraField.style.display = 'none';
+        }
+      }
+    }
+
+    function refreshDashboardButton() {
+      if (!dashboardBtn) return;
+      const url = getRemoteDashboardUrl();
+      dashboardBtn.disabled = !url;
+      dashboardBtn.title = url ? `打开远程监控看板 (${url})` : '请先填写 Cloudflare Worker 地址';
+    }
+
+    function syncInputsFromSettings() {
+      masterToggle.checked = Boolean(getSetting('remoteMonitorEnabled', false));
+      if (endpointEl && document.activeElement !== endpointEl) endpointEl.value = getSetting('remoteEndpoint', '');
+      if (tokenEl && document.activeElement !== tokenEl) tokenEl.value = getSetting('remoteToken', '');
+      if (deviceNameEl && document.activeElement !== deviceNameEl) deviceNameEl.value = getSetting('remoteDeviceName', '');
+      if (urlInput && document.activeElement !== urlInput) urlInput.value = getSetting('remoteNotifyUrl', '');
+      if (extraInput && document.activeElement !== extraInput) extraInput.value = getSetting('remoteNotifyExtra', '');
+      if (alertLimitEl) alertLimitEl.checked = Boolean(getSetting('remoteAlertLimitReached', true));
+      if (alertFaceEl) alertFaceEl.checked = Boolean(getSetting('remoteAlertFaceFailure', true));
+      if (alertStuckEl) alertStuckEl.checked = Boolean(getSetting('remoteAlertVideoStuck', true));
+      if (alertLessonEl) alertLessonEl.checked = Boolean(getSetting('remoteAlertLessonDone', true));
+      if (reportMinEl && document.activeElement !== reportMinEl) {
+        reportMinEl.value = String(getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN));
+      }
+      if (offlineMinEl && document.activeElement !== offlineMinEl) {
+        offlineMinEl.value = String(getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN));
+      }
+      renderChannelFields();
+      refreshDashboardButton();
+    }
+
+    function toggleExpanded() {
+      box.classList.toggle('expanded');
+    }
+
+    if (headerToggle) headerToggle.addEventListener('click', toggleExpanded);
+    if (expandBtn) expandBtn.addEventListener('click', toggleExpanded);
+
+    masterToggle.addEventListener('change', () => {
+      const enabled = masterToggle.checked;
+      setSetting('remoteMonitorEnabled', enabled);
+      if (enabled) {
+        // Auto-expand when user turns it on without configuring endpoint/channel yet
+        const hasConfig = Boolean(getSetting('remoteEndpoint', '') || getSetting('remoteNotifyUrl', ''));
+        if (!hasConfig) box.classList.add('expanded');
+        appendLog('远程监控与推送已开启');
+      } else {
+        appendLog('远程监控与推送已关闭');
+      }
+    });
+
+    if (endpointEl) {
+      endpointEl.addEventListener('change', () => {
+        setSetting('remoteEndpoint', endpointEl.value.trim());
+        refreshDashboardButton();
+      });
+    }
+    if (tokenEl) {
+      tokenEl.addEventListener('change', () => {
+        setSetting('remoteToken', tokenEl.value.trim());
+        refreshDashboardButton();
+      });
+    }
+    if (deviceNameEl) {
+      deviceNameEl.addEventListener('change', () => {
+        setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
+      });
+    }
+    channelEl.addEventListener('change', () => {
+      setSetting('remoteNotifyChannel', channelEl.value);
+      renderChannelFields();
+    });
+    if (urlInput) {
+      urlInput.addEventListener('change', () => {
+        setSetting('remoteNotifyUrl', urlInput.value.trim());
+      });
+    }
+    if (extraInput) {
+      extraInput.addEventListener('change', () => {
+        setSetting('remoteNotifyExtra', extraInput.value.trim());
+      });
+    }
+
+    if (alertLimitEl) alertLimitEl.addEventListener('change', () => setSetting('remoteAlertLimitReached', alertLimitEl.checked));
+    if (alertFaceEl) alertFaceEl.addEventListener('change', () => setSetting('remoteAlertFaceFailure', alertFaceEl.checked));
+    if (alertStuckEl) alertStuckEl.addEventListener('change', () => setSetting('remoteAlertVideoStuck', alertStuckEl.checked));
+    if (alertLessonEl) alertLessonEl.addEventListener('change', () => setSetting('remoteAlertLessonDone', alertLessonEl.checked));
+
+    if (reportMinEl) {
+      reportMinEl.addEventListener('change', () => {
+        const raw = Number(reportMinEl.value);
+        const clamped = Number.isFinite(raw)
+          ? Math.min(REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(raw)))
+          : REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN;
+        reportMinEl.value = String(clamped);
+        setSetting('remoteReportIntervalMin', clamped);
+      });
+    }
+
+    if (offlineMinEl) {
+      offlineMinEl.addEventListener('change', () => {
+        const raw = Number(offlineMinEl.value);
+        const clamped = Number.isFinite(raw)
+          ? Math.min(REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN, Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(raw)))
+          : REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN;
+        offlineMinEl.value = String(clamped);
+        setSetting('remoteOfflineThresholdMin', clamped);
+      });
+    }
+
+    if (testBtn) {
+      testBtn.addEventListener('click', async () => {
+        // Flush any unblurred input edits before testing
+        if (endpointEl) setSetting('remoteEndpoint', endpointEl.value.trim());
+        if (tokenEl) setSetting('remoteToken', tokenEl.value.trim());
+        if (deviceNameEl) setSetting('remoteDeviceName', deviceNameEl.value.trim().slice(0, 60));
+        if (urlInput) setSetting('remoteNotifyUrl', urlInput.value.trim());
+        if (extraInput) setSetting('remoteNotifyExtra', extraInput.value.trim());
+        refreshDashboardButton();
+
+        testBtn.disabled = true;
+        setFeedback('正在发送测试推送…');
+        try {
+          const res = await sendTestNotification();
+          setFeedback(res.message, res.ok ? 'ok' : 'error');
+          appendLog(res.ok ? `远程监控测试成功：${res.message}` : `远程监控测试失败：${res.message}`);
+        } catch (e) {
+          setFeedback(`测试异常：${e?.message || e}`, 'error');
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+    }
+
+    if (dashboardBtn) {
+      dashboardBtn.addEventListener('click', () => {
+        const url = getRemoteDashboardUrl();
+        if (url) window.open(url, '_blank', 'noopener,noreferrer');
+      });
+    }
+
+    onRemoteStatusChange((st) => {
+      if (!badgeEl) return;
+      badgeEl.textContent = st.text || '未开启';
+      badgeEl.className = `bfw-remote-badge${st.state && st.state !== 'idle' ? ` is-${st.state}` : ''}`;
+    });
+
+    // Sync UI when settings change programmatically (e.g. ZIP import)
+    for (const key of [
+      'remoteMonitorEnabled',
+      'remoteEndpoint',
+      'remoteToken',
+      'remoteDeviceName',
+      'remoteNotifyChannel',
+      'remoteNotifyUrl',
+      'remoteNotifyExtra',
+      'remoteAlertLimitReached',
+      'remoteAlertFaceFailure',
+      'remoteAlertVideoStuck',
+      'remoteAlertLessonDone',
+      'remoteReportIntervalMin',
+      'remoteOfflineThresholdMin',
+    ]) {
+      onChange(key, syncInputsFromSettings);
+    }
+
+    syncInputsFromSettings();
   }
 
   /**
@@ -10627,7 +12735,23 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         studyLimitMode: getSetting('studyLimitMode', 'none'),
         studyLimitLessons: getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS),
         studyLimitMinutes: getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES),
+        studyLimitNodeKey: getSetting('studyLimitNodeKey', ''),
+        studyLimitNodeCourseId: getSetting('studyLimitNodeCourseId', ''),
+        studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
         disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
+        remoteMonitorEnabled: getSetting('remoteMonitorEnabled', false),
+        remoteEndpoint: getSetting('remoteEndpoint', ''),
+        remoteToken: getSetting('remoteToken', ''),
+        remoteDeviceName: getSetting('remoteDeviceName', ''),
+        remoteNotifyChannel: getSetting('remoteNotifyChannel', 'none'),
+        remoteNotifyUrl: getSetting('remoteNotifyUrl', ''),
+        remoteNotifyExtra: getSetting('remoteNotifyExtra', ''),
+        remoteAlertLimitReached: getSetting('remoteAlertLimitReached', true),
+        remoteAlertFaceFailure: getSetting('remoteAlertFaceFailure', true),
+        remoteAlertVideoStuck: getSetting('remoteAlertVideoStuck', true),
+        remoteAlertLessonDone: getSetting('remoteAlertLessonDone', true),
+        remoteReportIntervalMin: getSetting('remoteReportIntervalMin', REMOTE_MONITOR_CONFIG.DEFAULT_REPORT_INTERVAL_MIN),
+        remoteOfflineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
         dynamicWeight: getSetting('dynamicWeight', true),
       };
       zip.file('settings.json', JSON.stringify(settings));
@@ -10949,14 +13073,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const raw = await zip.file('settings.json').async('text');
         const data = JSON.parse(raw);
         let count = 0;
-        const boolKeys = ['faceAutoClick', 'videoReplace', 'autoCompare', 'autoCourse', 'disableVisibilityCheck', 'dynamicWeight'];
+        const boolKeys = [
+          'faceAutoClick',
+          'videoReplace',
+          'autoCompare',
+          'autoCourse',
+          'disableVisibilityCheck',
+          'dynamicWeight',
+          'remoteMonitorEnabled',
+          'remoteAlertLimitReached',
+          'remoteAlertFaceFailure',
+          'remoteAlertVideoStuck',
+          'remoteAlertLessonDone',
+        ];
         for (const key of boolKeys) {
           if (key in data && typeof data[key] === 'boolean') {
             setSetting(key, data[key]);
             count++;
           }
         }
-        if (typeof data.studyLimitMode === 'string' && ['none', 'lessons', 'minutes'].includes(data.studyLimitMode)) {
+        if (typeof data.studyLimitMode === 'string' && ['none', 'lessons', 'minutes', 'node'].includes(data.studyLimitMode)) {
           setSetting('studyLimitMode', data.studyLimitMode);
           count++;
         }
@@ -10969,6 +13105,42 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
           setSetting('studyLimitMinutes', clamped);
           count++;
+        }
+        if (typeof data.remoteNotifyChannel === 'string'
+            && ['none', 'bark', 'telegram', 'feishu', 'dingtalk', 'wecom', 'serverchan', 'webhook'].includes(data.remoteNotifyChannel)) {
+          setSetting('remoteNotifyChannel', data.remoteNotifyChannel);
+          count++;
+        }
+        if (typeof data.remoteReportIntervalMin === 'number' && Number.isFinite(data.remoteReportIntervalMin)) {
+          const clamped = Math.min(
+            REMOTE_MONITOR_CONFIG.MAX_REPORT_INTERVAL_MIN,
+            Math.max(REMOTE_MONITOR_CONFIG.MIN_REPORT_INTERVAL_MIN, Math.round(data.remoteReportIntervalMin)),
+          );
+          setSetting('remoteReportIntervalMin', clamped);
+          count++;
+        }
+        if (typeof data.remoteOfflineThresholdMin === 'number' && Number.isFinite(data.remoteOfflineThresholdMin)) {
+          const clamped = Math.min(
+            REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN,
+            Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.round(data.remoteOfflineThresholdMin)),
+          );
+          setSetting('remoteOfflineThresholdMin', clamped);
+          count++;
+        }
+        for (const strKey of [
+          'studyLimitNodeKey',
+          'studyLimitNodeCourseId',
+          'studyLimitNodeLabel',
+          'remoteEndpoint',
+          'remoteToken',
+          'remoteDeviceName',
+          'remoteNotifyUrl',
+          'remoteNotifyExtra',
+        ]) {
+          if (typeof data[strKey] === 'string') {
+            setSetting(strKey, data[strKey]);
+            count++;
+          }
         }
         results.settings = { imported: count };
         onProgress?.('settings', 100, `已导入 ${count} 项设置`);
@@ -11245,6 +13417,23 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     videoProgress: 0, autoCourseEnabled: false,
   };
 
+  /** Latest normalized course catalog (written by course-processor, read by node picker). */
+  let latestCourseCatalog$1 = null;
+
+  /** Signature of last rendered <select> options to avoid unnecessary DOM rebuilds. */
+  let lastNodeSelectSignature = '';
+
+  /** Deferred rebuild flag when catalog changes while the <select> has focus. */
+  let pendingNodeSelectRebuild = false;
+
+  /**
+   * Return the latest normalized course catalog (or null if not yet loaded).
+   * @returns {import('../utils/study-limit.js').CourseCatalog|null}
+   */
+  function getLatestCourseCatalog() {
+    return latestCourseCatalog$1;
+  }
+
   /**
    * Update the course progress display in the panel.
    * Called by course-processor on every progress tick.
@@ -11263,7 +13452,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   /**
    * Update the study-limit progress/status block inside the panel.
    * @param {{
-   *   mode: 'none'|'lessons'|'minutes',
+   *   mode: 'none'|'lessons'|'minutes'|'node',
    *   active: boolean,
    *   reached: boolean,
    *   pct: number,
@@ -11295,6 +13484,153 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     const resetBtn = panelEl.querySelector('#bfw-limit-reset');
     if (resetBtn) resetBtn.style.display = snapshot.canReset ? '' : 'none';
+  }
+
+  /**
+   * Sync the selected value and quick-pick button states of the node picker
+   * without rebuilding <option> nodes.
+   */
+  function syncStudyLimitNodeSelection() {
+    if (!panelEl) return;
+    const selectEl = panelEl.querySelector('#bfw-limit-node-select');
+    const catalog = latestCourseCatalog$1;
+    const savedKey = getSetting('studyLimitNodeKey', '');
+    const savedCourseId = getSetting('studyLimitNodeCourseId', '');
+    const effectiveKey = (!catalog || !savedCourseId || savedCourseId === catalog.courseId)
+      ? savedKey
+      : '';
+
+    if (selectEl) {
+      const hasOption = effectiveKey
+        ? Array.from(selectEl.options).some((opt) => opt.value === effectiveKey)
+        : false;
+      selectEl.value = hasOption ? effectiveKey : '';
+    }
+
+    // Update quick-pick chips (本节结束 / 本章结束 / 下一节)
+    const quickBtns = panelEl.querySelectorAll('.bfw-limit-quick-btn');
+    if (!quickBtns.length) return;
+
+    const curLesson = catalog?.currentLesson || null;
+    const curChapter = catalog?.currentChapter || null;
+    const nextLesson = (catalog && curLesson && curLesson.globalIndex + 1 < catalog.flatLessons.length)
+      ? catalog.flatLessons[curLesson.globalIndex + 1]
+      : null;
+
+    quickBtns.forEach((btn) => {
+      const kind = btn.dataset.quickNode;
+      let targetKey = '';
+      let targetName = '';
+      if (kind === 'current-lesson' && curLesson) {
+        targetKey = curLesson.key;
+        targetName = curLesson.name;
+      } else if (kind === 'current-chapter' && curChapter) {
+        targetKey = curChapter.key;
+        targetName = curChapter.name;
+      } else if (kind === 'next-lesson' && nextLesson) {
+        targetKey = nextLesson.key;
+        targetName = nextLesson.name;
+      }
+
+      btn.disabled = !targetKey;
+      btn.classList.toggle('active', Boolean(targetKey && effectiveKey === targetKey));
+      btn.title = targetKey ? `刷完「${targetName}」后停止` : '当前不可用';
+    });
+  }
+
+  /**
+   * Rebuild the chapter/lesson <select> options from the latest course catalog.
+   * Skips DOM rebuilds if the catalog signature hasn't changed, and defers
+   * while the <select> is focused so an open native dropdown is never dismissed.
+   *
+   * @param {import('../utils/study-limit.js').CourseCatalog|null} catalog
+   * @param {boolean} [force=false]
+   */
+  function updateStudyLimitNodes(catalog, force = false) {
+    latestCourseCatalog$1 = catalog || null;
+    if (!panelEl) return;
+
+    const selectEl = panelEl.querySelector('#bfw-limit-node-select');
+    if (!selectEl) return;
+
+    const savedKey = getSetting('studyLimitNodeKey', '');
+    const savedCourseId = getSetting('studyLimitNodeCourseId', '');
+    const savedLabel = getSetting('studyLimitNodeLabel', '');
+    const nextSig = catalog
+      ? catalog.signature
+      : `EMPTY|${savedKey}|${savedCourseId}|${savedLabel}`;
+
+    if (!force && nextSig === lastNodeSelectSignature) {
+      syncStudyLimitNodeSelection();
+      return;
+    }
+
+    if (!force && document.activeElement === selectEl) {
+      pendingNodeSelectRebuild = true;
+      return;
+    }
+
+    pendingNodeSelectRebuild = false;
+    lastNodeSelectSignature = nextSig;
+    selectEl.textContent = '';
+
+    if (!catalog || catalog.chapters.length === 0) {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '等待课程目录加载…';
+      selectEl.appendChild(placeholder);
+
+      if (savedKey) {
+        const savedOpt = document.createElement('option');
+        savedOpt.value = savedKey;
+        savedOpt.textContent = savedLabel ? `已选：${savedLabel}` : '已保存目标节点（加载中…）';
+        selectEl.appendChild(savedOpt);
+      }
+      syncStudyLimitNodeSelection();
+      return;
+    }
+
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '-- 请选择刷完后停止的章/节 --';
+    selectEl.appendChild(placeholder);
+
+    for (const ch of catalog.chapters) {
+      if (ch.lessons.length === 0) continue;
+
+      const group = document.createElement('optgroup');
+      group.label = `${ch.name} (${ch.completedLessons}/${ch.totalLessons})`;
+
+      // Whole-chapter target option
+      const chapOpt = document.createElement('option');
+      chapOpt.value = ch.key;
+      chapOpt.textContent = `[整章] ${ch.name} (${ch.completedLessons}/${ch.totalLessons})${ch.completed ? ' ✓' : ''}`;
+      group.appendChild(chapOpt);
+
+      // Individual lesson options
+      for (const les of ch.lessons) {
+        const lesOpt = document.createElement('option');
+        lesOpt.value = les.key;
+        const mark = les.isCurrent ? '▶' : (les.completed ? '✓' : '○');
+        const rateSuffix = (!les.completed && les.studyRate > 0)
+          ? ` (${Math.round(les.studyRate)}%)`
+          : '';
+        lesOpt.textContent = `  ${mark} ${les.name}${rateSuffix}`;
+        group.appendChild(lesOpt);
+      }
+
+      selectEl.appendChild(group);
+    }
+
+    syncStudyLimitNodeSelection();
+  }
+
+  /**
+   * Flush any deferred node-select rebuild after the dropdown loses focus.
+   */
+  function flushPendingNodeSelectRefresh() {
+    if (!pendingNodeSelectRebuild) return;
+    updateStudyLimitNodes(latestCourseCatalog$1, true);
   }
 
   /** Cached last-written DOM values — avoids redundant DOM mutations. */
@@ -12209,6 +14545,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
                 <button type="button" class="bfw-limit-seg-btn active" data-limit-mode="none">不限</button>
                 <button type="button" class="bfw-limit-seg-btn" data-limit-mode="lessons">按节数</button>
                 <button type="button" class="bfw-limit-seg-btn" data-limit-mode="minutes">按时长</button>
+                <button type="button" class="bfw-limit-seg-btn" data-limit-mode="node">到节点</button>
               </div>
             </div>
             <div class="bfw-limit-config" id="bfw-limit-config" style="display: none;">
@@ -12218,6 +14555,18 @@ https://github.com/nodeca/pako/blob/main/LICENSE
                 <span class="bfw-limit-unit" id="bfw-limit-unit">节</span>
               </div>
               <div class="bfw-limit-presets" id="bfw-limit-presets"></div>
+            </div>
+            <div class="bfw-limit-node-config" id="bfw-limit-node-config" style="display: none;">
+              <div class="bfw-limit-node-quick" id="bfw-limit-node-quick">
+                <span class="bfw-limit-input-prefix">快捷选点</span>
+                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-lesson" disabled>本节结束</button>
+                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="current-chapter" disabled>本章结束</button>
+                <button type="button" class="bfw-limit-preset-btn bfw-limit-quick-btn" data-quick-node="next-lesson" disabled>下一节</button>
+              </div>
+              <select class="bfw-limit-node-select" id="bfw-limit-node-select" aria-label="选择刷完后停止的章节或课时">
+                <option value="">等待课程目录加载…</option>
+              </select>
+              <div class="bfw-limit-node-hint">刷完所选章节或课时后自动暂停视频并关闭自动刷课</div>
             </div>
             <div class="bfw-limit-progress" id="bfw-limit-progress" style="display: none;">
               <div class="bfw-limit-progress-head">
@@ -12241,6 +14590,88 @@ https://github.com/nodeca/pako/blob/main/LICENSE
               <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-disable-visibility-check" />
               <span class="bfw-toggle-slider"></span>
             </label>
+          </div>
+
+          <div class="bfw-remote-box" id="bfw-remote-box">
+            <div class="bfw-remote-header">
+              <div class="bfw-remote-header-left" id="bfw-remote-header-toggle" title="点击展开/收起远程监控配置">
+                <span class="bfw-remote-title">${icons.send} 远程监控与推送</span>
+                <span class="bfw-remote-badge" id="bfw-remote-badge">未开启</span>
+              </div>
+              <div class="bfw-remote-header-right">
+                <button type="button" class="bfw-remote-expand-btn" id="bfw-remote-expand-btn" title="展开/收起配置">${icons.chevronDown}</button>
+                <label class="bfw-toggle">
+                  <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-remote-monitor" />
+                  <span class="bfw-toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="bfw-remote-body" id="bfw-remote-body">
+              <div class="bfw-remote-field">
+                <label for="bfw-remote-endpoint">Cloudflare Worker 中继地址（支持看板、离线告警与防跨域）</label>
+                <input type="url" class="bfw-remote-input" id="bfw-remote-endpoint" placeholder="https://your-worker.workers.dev（留空仅直连）" />
+              </div>
+              <div class="bfw-remote-grid-2">
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-token">访问密钥 Token</label>
+                  <input type="password" class="bfw-remote-input" id="bfw-remote-token" placeholder="可选，对应 MONITOR_TOKEN" />
+                </div>
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-device-name">设备名称</label>
+                  <input type="text" class="bfw-remote-input" id="bfw-remote-device-name" placeholder="如：宿舍电脑" maxlength="60" />
+                </div>
+              </div>
+              <div class="bfw-remote-field">
+                <label for="bfw-remote-channel">消息推送渠道</label>
+                <select class="bfw-remote-select" id="bfw-remote-channel">
+                  <option value="none">不推送（仅看板监控）</option>
+                  <option value="bark">Bark（iOS 推送）</option>
+                  <option value="telegram">Telegram Bot</option>
+                  <option value="feishu">飞书自定义机器人</option>
+                  <option value="dingtalk">钉钉自定义机器人</option>
+                  <option value="wecom">企业微信群机器人</option>
+                  <option value="serverchan">Server酱</option>
+                  <option value="webhook">自定义 Webhook (JSON)</option>
+                </select>
+              </div>
+              <div class="bfw-remote-field" id="bfw-remote-url-field" style="display: none;">
+                <label for="bfw-remote-notify-url" id="bfw-remote-url-label">推送地址</label>
+                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-url" placeholder="" />
+              </div>
+              <div class="bfw-remote-field" id="bfw-remote-extra-field" style="display: none;">
+                <label for="bfw-remote-notify-extra" id="bfw-remote-extra-label">附加参数</label>
+                <input type="text" class="bfw-remote-input" id="bfw-remote-notify-extra" placeholder="" />
+              </div>
+              <div class="bfw-remote-checks">
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-limit" checked /> 达标/到节点停
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-face" checked /> 人脸验证失败
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-stuck" checked /> 卡住/页面离线
+                </label>
+                <label class="bfw-remote-check">
+                  <input type="checkbox" id="bfw-remote-alert-lesson" checked /> 每节完成通知
+                </label>
+              </div>
+              <div class="bfw-remote-grid-2">
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-report-min">定时汇报 (分钟, 0关)</label>
+                  <input type="number" class="bfw-remote-input" id="bfw-remote-report-min" min="0" max="240" step="5" value="30" />
+                </div>
+                <div class="bfw-remote-field">
+                  <label for="bfw-remote-offline-min">离线判定 (分钟)</label>
+                  <input type="number" class="bfw-remote-input" id="bfw-remote-offline-min" min="2" max="60" step="1" value="3" />
+                </div>
+              </div>
+              <div class="bfw-remote-actions">
+                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-test">${icons.send} 测试推送</button>
+                <button type="button" class="bfw-btn bfw-btn-ghost" id="bfw-btn-remote-dashboard" disabled>打开看板</button>
+              </div>
+              <div class="bfw-remote-feedback" id="bfw-remote-feedback"></div>
+            </div>
           </div>
         </div>
 
@@ -12341,6 +14772,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {string} message - The log message text
    */
   function appendLog(message) {
+    recordMonitorLog(message);
     if (!panelEl) return;
     const logArea = panelEl.querySelector('#bfw-log-area');
     if (!logArea) return;
@@ -12364,11 +14796,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @param {string} [text] - Override status text
    */
   function setStatus(active, text) {
+    const resolved = text || (active ? '运行中 — 摄像头已替换' : '已停止');
+    updateMonitorStatusText(resolved);
     if (!panelEl) return;
     const dot = panelEl.querySelector('.bfw-status-dot');
     const label = panelEl.querySelector('.bfw-status-text');
     if (dot) dot.classList.toggle('inactive', !active);
-    if (label) label.textContent = text || (active ? '运行中 — 摄像头已替换' : '已停止');
+    if (label) label.textContent = resolved;
   }
 
   /**
@@ -13889,6 +16323,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     warn(`Retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} attempts). Stopping auto-processor.`);
     appendLog(`自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
     setStatus(false, '已停止 — 重试次数已达上限');
+    notifyFaceFailure(`人脸验证自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
     stopAutoProcessor();
   }
 
@@ -14138,6 +16573,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       warn(`Compare retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}). Stopping.`);
       appendLog(`对比重试次数已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
       setStatus(false, '已停止 — 对比重试次数已达上限');
+      notifyFaceFailure(`人脸对比重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
       transitionState('photo_taken'); // terminal state — blocks Watchdog and new sequences
       return true; // modal is present; caller should not start a new sequence
     }
@@ -14326,6 +16762,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         transitionState('photo_taken');
         appendLog('对比重试已达上限，已暂停 — 请手动操作');
         setStatus(false, '已暂停 — 对比重试已达上限');
+        notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
       }
       return true;
     }
@@ -14352,6 +16789,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         transitionState('photo_taken');
         appendLog('对比重试已达上限，已暂停 — 请手动操作');
         setStatus(false, '已暂停 — 对比重试已达上限');
+        notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
         return true;
       }
       // Keep compareAttempts — watchdog fires on transient stalls, not
@@ -14394,6 +16832,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       transitionState('photo_taken');
       appendLog('对比重试已达上限，已暂停 — 请手动操作');
       setStatus(false, '已暂停 — 对比重试已达上限');
+      notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
       return true;
     }
 
@@ -15528,6 +17967,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   /** @type {boolean} Whether the bfw:reset-study-limit listener is registered */
   let resetLimitListenerBound = false;
 
+  /** @type {import('../utils/study-limit.js').CourseCatalog|null} Latest normalized course catalog */
+  let latestCourseCatalog = null;
+
   /** Timestamp until which platform-initiated auto-next play() calls are suppressed after limit stop */
   let postLimitStopUntil = 0;
 
@@ -15665,8 +18107,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         window.location.reload();
       } else if (!stallReloadLimitLogged) {
         stallReloadLimitLogged = true;
+        const msg = `视频持续卡死且自动刷新已达上限（10分钟内 ${COURSE_CONFIG.STALL_MAX_PAGE_RELOADS} 次），请检查网络或手动刷新`;
         warn('Course: stall auto-reload rate limit reached — manual intervention needed');
-        appendLog(`视频持续卡死且自动刷新已达上限（10分钟内 ${COURSE_CONFIG.STALL_MAX_PAGE_RELOADS} 次），请检查网络或手动刷新`);
+        appendLog(msg);
+        notifyVideoStuck(msg);
       }
       return;
     }
@@ -15715,16 +18159,54 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       : normalizeLimitValue('minutes', getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES));
   }
 
-  function pushStudyLimitUI(timerPausedHint = null) {
+  function getConfiguredNodeLimit() {
+    const courseId = currentCourseId || latestCourseCatalog?.courseId || '';
+    return {
+      courseId,
+      nodeKey: getSetting('studyLimitNodeKey', ''),
+      nodeCourseId: getSetting('studyLimitNodeCourseId', ''),
+      nodeLabel: getSetting('studyLimitNodeLabel', ''),
+    };
+  }
+
+  /**
+   * Build and cache the normalized course catalog for the current course.
+   * @param {string} courseId
+   * @returns {import('../utils/study-limit.js').CourseCatalog|null}
+   */
+  function refreshCourseCatalog(courseId) {
+    const rawChapters = getCourseData();
+    const domLessonName = getPlayingLessonNameFromDOM();
+    latestCourseCatalog = buildCourseCatalog(courseId, rawChapters, domLessonName);
+    updateStudyLimitNodes(latestCourseCatalog);
+    return latestCourseCatalog;
+  }
+
+  function pushStudyLimitUI(videoProgress = null, timerPausedHint = null) {
     const mode = getSetting('studyLimitMode', 'none');
     const lessonsTarget = getSetting('studyLimitLessons', STUDY_LIMIT_CONFIG.DEFAULT_LESSONS);
     const minutesTarget = getSetting('studyLimitMinutes', STUDY_LIMIT_CONFIG.DEFAULT_MINUTES);
     const autoCourseEnabled = getSetting('autoCourse', false);
+    const nodeCfg = getConfiguredNodeLimit();
+    const vidPct = videoProgress !== null ? videoProgress : getVideoInfo().progress;
     const hint = (mode === 'minutes' && autoCourseEnabled)
       ? (timerPausedHint !== null ? timerPausedHint : getActivePlaybackState().pausedReason)
       : null;
-    const snapshot = buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCourseEnabled, lastLimitReachedSummary, hint);
+    const snapshot = buildLimitSnapshot(
+      mode,
+      lessonsTarget,
+      minutesTarget,
+      autoCourseEnabled,
+      lastLimitReachedSummary,
+      {
+        ...nodeCfg,
+        catalog: latestCourseCatalog,
+        videoProgress: vidPct,
+      },
+      hint,
+    );
     updateStudyLimitUI(snapshot);
+    updateMonitorSnapshot({ limitSnapshot: snapshot });
   }
 
   function stopLimitTimer() {
@@ -15750,7 +18232,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         const targetMin = getConfiguredLimitTarget('minutes');
         handleLimitReached(`已达有效时长目标（${targetMin} 分钟）`);
       } else {
-        pushStudyLimitUI(pausedReason);
+        pushStudyLimitUI(null, pausedReason);
       }
     }, 1000);
   }
@@ -15803,6 +18285,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     appendLog(`🎯 ${reasonText}，已暂停视频并停止自动刷课（过人脸设置已保留）`);
     setStatus(false, `已达目标 — ${reasonText}`);
     pushStudyLimitUI();
+    notifyLimitReached(reasonText);
   }
 
   /**
@@ -15818,6 +18301,30 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (mode === 'none') {
       stopLimitTimer();
       resetLimitState();
+      pushStudyLimitUI();
+      return;
+    }
+
+    if (mode === 'node') {
+      stopLimitTimer();
+      const courseId = currentCourseId || parseCourseProgress().courseId;
+      if (courseId) refreshCourseCatalog(courseId);
+      const nodeCfg = getConfiguredNodeLimit();
+      const { resumed, reached, reason, label } = initOrResumeNodeLimit(nodeCfg, latestCourseCatalog);
+
+      if (reached) {
+        handleLimitReached(reason || `已刷完目标节点（${label || '所选节点'}）`);
+        return;
+      }
+
+      if (label) {
+        appendLog(resumed
+          ? `刷课节点限额已续计：刷完 ${label} 后停止`
+          : `刷课节点限额已启动：刷完 ${label} 后停止`);
+      } else {
+        appendLog('刷课限额已设为「到节点」，请在面板中选择目标章节或课时');
+      }
+
       pushStudyLimitUI();
       return;
     }
@@ -16281,6 +18788,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (resumeAttempts >= COURSE_CONFIG.MAX_RESUME_ATTEMPTS) {
           warn('Course: max resume attempts reached, giving up');
           appendLog('视频自动恢复失败，请手动播放');
+          notifyVideoStuck(`视频自动恢复播放失败（已重试 ${COURSE_CONFIG.MAX_RESUME_ATTEMPTS} 次），请手动播放`);
           return;
         }
 
@@ -16321,12 +18829,43 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // When the platform auto-navigates to the next course after face
     // verification, reset the no-repeat exclusion so images used in the
     // previous course are eligible again.
+    let courseTransitioned = false;
     if (currentCourseId && courseProgress.courseId && currentCourseId !== courseProgress.courseId) {
       debug(`Course: transition detected "${currentCourseId}" → "${courseProgress.courseId}" — resetting no-repeat state`);
       resetNoRepeatState();
       resetStallTracker();
       currentCourseId = courseProgress.courseId;
       lastReactCompletedLessons = courseProgress.totalLessons > 0 ? courseProgress.completedLessons : null;
+      courseTransitioned = true;
+    } else if (!currentCourseId && courseProgress.courseId) {
+      currentCourseId = courseProgress.courseId;
+    }
+
+    // Keep normalized course catalog and node picker dropdown in sync
+    const catalog = refreshCourseCatalog(courseProgress.courseId);
+
+    // Keep remote monitor snapshot fresh and check for silent playback stalls
+    updateMonitorSnapshot({
+      courseId: courseProgress.courseId,
+      courseName: courseProgress.courseName,
+      currentChapter: courseProgress.currentChapter,
+      currentLesson: courseProgress.currentName,
+      completedLessons: courseProgress.completedLessons,
+      totalLessons: courseProgress.totalLessons,
+      curChapDone: courseProgress.curChapDone,
+      curChapLessons: courseProgress.curChapLessons,
+      remainingMinutes: courseProgress.remainingMinutes,
+      videoProgress: videoInfo.progress,
+      videoPaused: videoInfo.paused,
+    });
+    checkVideoStall(videoInfo);
+
+    if (courseTransitioned && getSetting('studyLimitMode', 'none') === 'node') {
+      if (getSetting('autoCourse', false)) {
+        activateStudyLimitRun();
+      } else {
+        pushStudyLimitUI(videoInfo.progress);
+      }
     }
 
     // Primary lesson counter for study limit: trust Baifenwang's real React
@@ -16348,10 +18887,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (state) {
           appendLog(`刷课限额进度：已真实完成 ${state.completedLessons}/${state.target} 节`);
         }
-        pushStudyLimitUI();
+        pushStudyLimitUI(videoInfo.progress);
       } else {
         lastReactCompletedLessons = courseProgress.completedLessons;
       }
+    }
+
+    // Evaluate target-node stop condition on React state / chapter progression updates
+    if (getSetting('studyLimitMode', 'none') === 'node') {
+      if (getSetting('autoCourse', false) && catalog) {
+        const { reached, reason } = evaluateNodeLimitOnProgress(catalog);
+        if (reached) {
+          handleLimitReached(reason || '已刷完目标节点');
+          return;
+        }
+      }
+      pushStudyLimitUI(videoInfo.progress);
     }
 
     updateCourseProgress({
@@ -16413,7 +18964,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (!running) return;
     scheduleStuckCheck();
     if (getSetting('studyLimitMode', 'none') === 'minutes') {
-      pushStudyLimitUI('视频已暂停，计时已暂停');
+      pushStudyLimitUI(null, '视频已暂停，计时已暂停');
     }
   }
 
@@ -16424,8 +18975,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     const videoInfo = getVideoInfo();
     const courseProgress = parseCourseProgress();
+    // Capture catalog + ended lesson BEFORE invalidating cache or letting platform navigate
+    const catalogBeforeNav = refreshCourseCatalog(courseProgress.courseId);
+    const endedLessonKey = catalogBeforeNav?.currentLesson?.key || null;
     const endedLessonName = courseProgress.currentName || '';
     const prevCompleted = courseProgress.completedLessons;
+
     appendLog(`视频播放完成 (${endedLessonName || '当前课程'})`);
     info(`Course: video ended — ${endedLessonName}`);
 
@@ -16436,10 +18991,37 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       autoCourseEnabled: getSetting('autoCourse', false),
     });
 
+    updateMonitorSnapshot({
+      courseId: courseProgress.courseId,
+      courseName: courseProgress.courseName,
+      currentChapter: courseProgress.currentChapter,
+      currentLesson: endedLessonName,
+      completedLessons: courseProgress.completedLessons,
+      totalLessons: courseProgress.totalLessons,
+      videoProgress: 100,
+      videoPaused: false,
+    });
+
     // Re-invalidate cache — platform may update React studyStatus or navigate to next lesson
     invalidateCourseCache();
 
     if (!running || !getSetting('autoCourse', false)) return;
+
+    const limitMode = getSetting('studyLimitMode', 'none');
+
+    // Node mode immediate stop check (only fires right away if target is confirmed >=98% / studyStatus=3
+    // or if replaying an already-completed target; otherwise waits for the sync recheck below).
+    if (limitMode === 'node') {
+      const nodeEval = evaluateNodeLimitOnVideoEnded(catalogBeforeNav, endedLessonKey);
+      if (nodeEval.reached) {
+        handleLimitReached(nodeEval.reason || '已刷完目标节点');
+        return;
+      }
+      if (nodeEval.pendingSync) {
+        appendLog(`目标节点视频已播完，等待百分网同步 100% 进度后再确认停止…`);
+      }
+      pushStudyLimitUI(100);
+    }
 
     // When React course tree is available, verify real 100% completion (studyStatus === 3)
     // after a short sync delay instead of blindly trusting <video> `ended`.
@@ -16450,7 +19032,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
         invalidateCourseCache();
         const fresh = parseCourseProgress();
-        // Let pushProgress() process any real completedLessons increase first
+        // Let pushProgress() process any real completedLessons / node completion first
         pushProgress();
 
         // If autoCourse was stopped by reaching the real target, we're done
@@ -16474,20 +19056,27 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           } catch (e) {
             warn('Course: incomplete-lesson replay failed:', e);
           }
+          return;
         }
+
+        // Lesson genuinely completed or platform moved on — notify remote monitor
+        notifyLessonCompleted(endedLessonName || '当前课时');
       }, COURSE_CONFIG.ENDED_SYNC_RECHECK_MS);
       return;
     }
 
     // Fallback ONLY when React course data is completely unavailable:
-    // require actual playback to have reached ≥95% of duration before counting.
-    if (getSetting('studyLimitMode', 'none') === 'lessons') {
-      const reachedEnd = videoInfo.duration > 0 && videoInfo.currentTime >= videoInfo.duration * 0.95;
-      if (!reachedEnd) {
-        warn(`Course: video ended prematurely (${videoInfo.progress}%), not counting towards lesson limit`);
-        appendLog(`⚠️ 视频异常提前结束（${videoInfo.progress}%），不计入已完成节数`);
-        return;
-      }
+    // require actual playback to have reached >=95% of duration before counting.
+    let stoppedByLimit = false;
+    let limitHint = '';
+    const reachedEnd = videoInfo.duration > 0 && videoInfo.currentTime >= videoInfo.duration * 0.95;
+    if (!reachedEnd) {
+      warn(`Course: video ended prematurely (${videoInfo.progress}%), not counting towards lesson limit`);
+      appendLog(`⚠️ 视频异常提前结束（${videoInfo.progress}%），不计入已完成节数`);
+      return;
+    }
+
+    if (limitMode === 'lessons') {
       const now = Date.now();
       if (now - lastEndedCountAt > 3000) {
         lastEndedCountAt = now;
@@ -16495,11 +19084,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (reached) {
           const targetLessons = getConfiguredLimitTarget('lessons');
           handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+          stoppedByLimit = true;
         } else if (state) {
-          appendLog(`刷课限额进度：已完成 ${state.completedLessons}/${state.target} 节`);
-          pushStudyLimitUI();
+          limitHint = `已完成 ${state.completedLessons}/${state.target} 节`;
+          appendLog(`刷课限额进度：${limitHint}`);
+          pushStudyLimitUI(100);
         }
       }
+    }
+
+    if (!stoppedByLimit) {
+      notifyLessonCompleted(endedLessonName || '当前课时', limitHint);
     }
   }
 
@@ -16687,8 +19282,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       });
     }
 
-    // Initial progress push
+    // Initial progress push & start remote monitor
     pushProgress();
+    startRemoteMonitor();
   }
 
   // ---------------------------------------------------------------------------
@@ -16740,6 +19336,28 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     lastLimitReachedSummary = null;
     const mode = getSetting('studyLimitMode', 'none');
     const autoCourseEnabled = getSetting('autoCourse', false);
+
+    if (mode === 'node') {
+      stopLimitTimer();
+      const courseId = currentCourseId || parseCourseProgress().courseId;
+      if (courseId && !latestCourseCatalog) {
+        refreshCourseCatalog(courseId);
+      }
+      const nodeCfg = getConfiguredNodeLimit();
+      const { reached, reason, label, changed } = updateNodeLimitConfig(nodeCfg, latestCourseCatalog, autoCourseEnabled);
+
+      if (reached && autoCourseEnabled) {
+        handleLimitReached(reason || `已刷完目标节点（${label || '所选节点'}）`);
+        return;
+      }
+
+      if (autoCourseEnabled && changed && label) {
+        appendLog(`刷课节点目标已更新：刷完 ${label} 后停止`);
+      }
+      pushStudyLimitUI();
+      return;
+    }
+
     const targetVal = getConfiguredLimitTarget(mode);
     const { reached } = updateLimitConfig(mode, targetVal, autoCourseEnabled);
 
@@ -16756,6 +19374,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   onChange('studyLimitMode', onStudyLimitSettingChange);
   onChange('studyLimitLessons', onStudyLimitSettingChange);
   onChange('studyLimitMinutes', onStudyLimitSettingChange);
+  onChange('studyLimitNodeKey', onStudyLimitSettingChange);
 
   /**
    * @file Main entry point for baifenwang-auto-study userscript.
