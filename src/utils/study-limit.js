@@ -145,15 +145,9 @@ export function initOrResumeLimit(mode, limitValue, now = Date.now()) {
   if (existing && existing.active && existing.mode === mode) {
     const ageMs = now - existing.lastTickAt;
     if (ageMs >= 0 && ageMs <= STUDY_LIMIT_CONFIG.RESUME_MAX_AGE_MS) {
-      const next = { ...existing, target };
-      if (mode === 'minutes') {
-        const gapSec = ageMs / 1000;
-        // Credit normal page-reload/transition time; ignore long idle gaps
-        if (gapSec > 0 && gapSec <= STUDY_LIMIT_CONFIG.REFRESH_GAP_CAP_S) {
-          next.elapsedSeconds += gapSec;
-        }
-      }
-      next.lastTickAt = now;
+      // Do NOT credit reload/offline gap time to elapsedSeconds — only real
+      // active playback time should count toward the duration budget.
+      const next = { ...existing, target, lastTickAt: now };
       _state = next;
       writePersistedState(_state);
       debug(`StudyLimit: resumed ${mode} run (progress=${mode === 'lessons' ? next.completedLessons : Math.round(next.elapsedSeconds)}/${target})`);
@@ -178,25 +172,35 @@ export function initOrResumeLimit(mode, limitValue, now = Date.now()) {
 /**
  * Advance elapsed time for a duration-limited run.
  *
+ * When `isActivelyPlaying` is false (video paused, buffering/stalled, or
+ * blocked by face verification), `lastTickAt` still advances so the idle gap
+ * is discarded rather than credited later, while `elapsedSeconds` stays frozen.
+ *
  * @param {number} [now=Date.now()]
- * @returns {{ reached: boolean, state: StudyLimitState|null }}
+ * @param {boolean} [isActivelyPlaying=true]
+ * @returns {{ reached: boolean, state: StudyLimitState|null, credited: boolean }}
  */
-export function tickLimitTime(now = Date.now()) {
+export function tickLimitTime(now = Date.now(), isActivelyPlaying = true) {
   if (!_state || !_state.active || _state.mode !== 'minutes') {
-    return { reached: false, state: _state };
+    return { reached: false, state: _state, credited: false };
   }
 
   const rawDeltaSec = (now - _state.lastTickAt) / 1000;
   const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-  _state.elapsedSeconds += deltaSec;
   _state.lastTickAt = now;
+
+  if (!isActivelyPlaying) {
+    return { reached: false, state: _state, credited: false };
+  }
+
+  _state.elapsedSeconds += deltaSec;
 
   const reached = isReached(_state);
   if (reached || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS) {
     writePersistedState(_state);
   }
 
-  return { reached, state: _state };
+  return { reached, state: _state, credited: deltaSec > 0 };
 }
 
 /**
@@ -266,16 +270,11 @@ export function resetLimitState() {
 
 /**
  * Synchronously flush active timed run state before page unload.
+ * Only refreshes `lastTickAt` (does NOT credit unverified wall-clock time).
  */
 export function flushLimitStateSync() {
   if (!_state || !_state.active) return;
-  if (_state.mode === 'minutes') {
-    const now = Date.now();
-    const rawDeltaSec = (now - _state.lastTickAt) / 1000;
-    const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-    _state.elapsedSeconds += deltaSec;
-    _state.lastTickAt = now;
-  }
+  _state.lastTickAt = Date.now();
   writePersistedState(_state);
 }
 
@@ -295,6 +294,7 @@ export function getActiveLimitState() {
  * @param {number} minutesTarget
  * @param {boolean} autoCourseEnabled
  * @param {string|null} [reachedSummary=null] - Non-null right after auto-stopping on target
+ * @param {string|null} [timerPausedHint=null] - Non-null when duration timer is frozen due to pause/buffer/face modal
  * @returns {{
  *   mode: StudyLimitMode,
  *   active: boolean,
@@ -305,7 +305,14 @@ export function getActiveLimitState() {
  *   canReset: boolean,
  * }}
  */
-export function buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCourseEnabled, reachedSummary = null) {
+export function buildLimitSnapshot(
+  mode,
+  lessonsTarget,
+  minutesTarget,
+  autoCourseEnabled,
+  reachedSummary = null,
+  timerPausedHint = null,
+) {
   if (reachedSummary) {
     return {
       mode,
@@ -313,7 +320,7 @@ export function buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCours
       reached: true,
       pct: 100,
       label: reachedSummary,
-      detail: '已暂停视频并关闭自动刷课与验证',
+      detail: '已暂停视频并关闭自动刷课（过人脸设置已保留）',
       canReset: false,
     };
   }
@@ -357,7 +364,7 @@ export function buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCours
       reached: false,
       pct,
       label: `已刷 ${done} / ${target} 节`,
-      detail: remain > 0 ? `剩余 ${remain} 节` : '即将停止',
+      detail: remain > 0 ? `剩余 ${remain} 节（以百分网 100% 进度为准）` : '即将停止',
       canReset: done > 0,
     };
   }
@@ -366,13 +373,19 @@ export function buildLimitSnapshot(mode, lessonsTarget, minutesTarget, autoCours
   const targetSec = _state.target;
   const remainSec = Math.max(0, targetSec - elapsed);
   const pct = Math.min(100, Math.round((elapsed / Math.max(targetSec, 1)) * 100));
+  const label = timerPausedHint
+    ? `剩余 ${formatCountdown(remainSec)}（已暂停计时）`
+    : `剩余 ${formatCountdown(remainSec)}`;
+  const detail = timerPausedHint
+    ? `${timerPausedHint} · 已有效学习 ${formatCountdown(elapsed)}`
+    : `已有效学习 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`;
   return {
     mode,
     active: true,
     reached: false,
     pct,
-    label: `剩余 ${formatCountdown(remainSec)}`,
-    detail: `已学 ${formatCountdown(elapsed)} / ${Math.round(targetSec / 60)} 分钟`,
+    label,
+    detail,
     canReset: elapsed >= 1,
   };
 }

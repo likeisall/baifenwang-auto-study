@@ -133,6 +133,18 @@ export const COURSE_CONFIG = {
   MAX_RESUME_ATTEMPTS: 3,
   /** Resume attempt cooldown (ms) */
   RESUME_COOLDOWN_MS: 5000,
+  /** Seconds without currentTime advancing while unpaused before stage-1 nudge */
+  STALL_NUDGE_THRESHOLD_S: 25,
+  /** Seconds without currentTime advancing before stage-2 stream reload */
+  STALL_RELOAD_STREAM_S: 55,
+  /** Seconds without currentTime advancing before stage-3 page reload (clears dead cache) */
+  STALL_PAGE_RELOAD_S: 105,
+  /** Max automatic page reloads within STALL_RELOAD_WINDOW_MS (anti-loop guard) */
+  STALL_MAX_PAGE_RELOADS: 3,
+  /** Time window (ms) for counting automatic stall page reloads */
+  STALL_RELOAD_WINDOW_MS: 10 * 60 * 1000,
+  /** Delay (ms) after video ended to re-check React completion status */
+  ENDED_SYNC_RECHECK_MS: 2500,
 };
 
 // ---------------------------------------------------------------------------

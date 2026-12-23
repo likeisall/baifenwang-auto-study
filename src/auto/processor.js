@@ -39,6 +39,8 @@ let retryExhausted = false;
 let retryBackoffTimer = null;
 let debounceTimer = null;
 let compareRetries = 0;
+/** In-memory suspension while stopped by study limit (preserves faceAutoClick setting) */
+let limitSuspended = false;
 
 /**
  * Consecutive compare-fail counter for the retake→compare loop.
@@ -721,8 +723,8 @@ function startModalSequence(modal) {
  * @returns {boolean} Whether the modal was detected
  */
 function checkAndStartSequence() {
-  // Check settings — skip if auto-click is disabled
-  if (!isFaceAutoActive()) {
+  // Check settings — skip if auto-click is disabled or temporarily suspended by study limit
+  if (!isFaceAutoActive() || limitSuspended) {
     debug('Auto-processor: face auto not active, skipping');
     return false;
   }
@@ -852,6 +854,8 @@ function onRetry() {
     appendLog('手动重试已忽略 — 过人脸已关闭');
     return;
   }
+
+  resumeFaceAutoFromLimit();
 
   info('Manual retry received — scanning for face UI elements');
   appendLog('已触发手动重试');
@@ -1008,12 +1012,51 @@ export function resetAutoSequence() {
   debug('Auto-processor: sequence reset for camera toggle');
 }
 
+/**
+ * Check whether a face verification modal is currently visible on the page.
+ * Used by course-processor to avoid misclassifying verification waits as
+ * video buffering stalls or counting idle time toward study duration limits.
+ * @returns {boolean}
+ */
+export function isFaceModalVisible() {
+  const modal = document.querySelector(FACE_UI_SELECTORS.MODAL);
+  if (!modal) return false;
+  const style = window.getComputedStyle ? window.getComputedStyle(modal) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Temporarily suspend face auto-click in memory when a study limit is reached.
+ * Unlike `setSetting('faceAutoClick', false)`, this keeps the user's persisted
+ * checkbox checked so it automatically resumes on the next study run.
+ */
+export function suspendFaceAutoForLimit() {
+  limitSuspended = true;
+  if (observerUnsubscribe) {
+    stopAutoProcessor();
+  }
+  debug('Auto-processor: suspended in memory (study limit reached)');
+}
+
+/**
+ * Lift the temporary study-limit suspension and sync with persisted settings.
+ */
+export function resumeFaceAutoFromLimit() {
+  if (!limitSuspended) return;
+  limitSuspended = false;
+  syncProcessorFromSettings();
+  debug('Auto-processor: resumed from study-limit suspension');
+}
+
 // ---------------------------------------------------------------------------
 // Settings listener
 // ---------------------------------------------------------------------------
 
 function syncProcessorFromSettings() {
-  const shouldRun = isFaceAutoActive();
+  const shouldRun = isFaceAutoActive() && !limitSuspended;
   if (shouldRun && !observerUnsubscribe) {
     startAutoProcessor();
   } else if (!shouldRun && observerUnsubscribe) {
@@ -1021,7 +1064,10 @@ function syncProcessorFromSettings() {
   }
 }
 
-onChange('faceAutoClick', () => syncProcessorFromSettings());
+onChange('faceAutoClick', () => {
+  limitSuspended = false;
+  syncProcessorFromSettings();
+});
 
 // When autoCompare is toggled ON while paused at photo_taken, resume the flow
 onChange('autoCompare', (val) => {
