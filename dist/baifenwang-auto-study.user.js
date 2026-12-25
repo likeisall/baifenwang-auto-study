@@ -2,7 +2,7 @@
 // @name           百分网自动刷课助手
 // @description    自动完成百分网人脸验证与课程播放，支持防切屏检测、刷课限额、远程监控推送与人脸图片管理
 // @namespace      https://github.com/likeisall/baifenwang-auto-study
-// @version        1.5.0
+// @version        1.6.0
 // @author         likeisall
 // @license        MIT
 // @homepageURL    https://github.com/likeisall/baifenwang-auto-study
@@ -346,7 +346,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   // Script metadata
   const SCRIPT_NAME = '百分网自动刷课助手';
-  const SCRIPT_VERSION = '1.5.0';
+  const SCRIPT_VERSION = '1.6.0';
   const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
   const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
   const UPDATE_API_URL = '';
@@ -10097,6 +10097,21 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       : `${endpoint}/monitor`;
   }
 
+  /**
+   * Build the one-tap mobile pull URL for the configured Worker endpoint.
+   * Opening this URL on phone immediately displays and pushes the latest progress.
+   * @returns {string}
+   */
+  function getRemotePullUrl() {
+    const endpoint = getEffectiveWorkerEndpoint();
+    if (!endpoint) return '';
+    const qs = new URLSearchParams();
+    qs.set('device', getRemoteDeviceId());
+    const token = String(getSetting('remoteToken', '') || '').trim();
+    if (token) qs.set('token', token);
+    return `${endpoint}/pull?${qs.toString()}`;
+  }
+
   function getNotifyConfig() {
     const channel = String(getSetting('remoteNotifyChannel', 'none') || 'none').trim().toLowerCase();
     return {
@@ -11489,7 +11504,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       directSupported: false,
       urlLabel: '企业微信 Webhook 地址',
       urlPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...',
-      hint: '在企业微信群聊右上角 → 群机器人 → 添加机器人中获取 Webhook 地址。',
+      hint: '在企业微信群聊右上角 → 群机器人 → 添加机器人中获取 Webhook；每条推送底部都会附带「立即索取最新进度」可点击链接。',
     },
     serverchan: {
       name: 'Server酱（微信推送）',
@@ -11734,6 +11749,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         <div class="bfw-rm-feedback" id="bfw-rm-feedback"></div>
         <div class="bfw-rm-footer-actions">
           <button type="button" class="bfw-rm-btn bfw-rm-btn-ghost" id="bfw-rm-btn-test">${icons.send} 发送测试</button>
+          <button type="button" class="bfw-rm-btn bfw-rm-btn-ghost" id="bfw-rm-btn-copy-pull" disabled>${icons.refresh} 复制索取链接</button>
           <button type="button" class="bfw-rm-btn bfw-rm-btn-ghost" id="bfw-rm-btn-dashboard" disabled>${icons.externalLink} 打开看板</button>
           <button type="button" class="bfw-rm-btn bfw-rm-btn-primary" id="bfw-rm-btn-done">完成</button>
         </div>
@@ -11776,6 +11792,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const reportMinEl = overlay.querySelector('#bfw-rm-report-min');
     const dailyTextEl = overlay.querySelector('#bfw-rm-daily-text');
     const testBtn = overlay.querySelector('#bfw-rm-btn-test');
+    const copyPullBtn = overlay.querySelector('#bfw-rm-btn-copy-pull');
     const dashboardBtn = overlay.querySelector('#bfw-rm-btn-dashboard');
     const feedbackEl = overlay.querySelector('#bfw-rm-feedback');
 
@@ -11788,6 +11805,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const url = getRemoteDashboardUrl();
       dashboardBtn.disabled = !url;
       dashboardBtn.title = url ? `打开远程监控看板 (${url})` : '切换到 Worker 模式并填写地址后可打开看板';
+
+      const pullUrl = getRemotePullUrl();
+      if (copyPullBtn) {
+        copyPullBtn.disabled = !pullUrl;
+        copyPullBtn.title = pullUrl
+          ? `复制一键索取链接 (${pullUrl})，可发到企业微信置顶/收藏随时点开索取进度`
+          : '切换到 Worker 模式并填写地址后可复制一键索取链接';
+      }
     }
 
     function syncReportChips(val) {
@@ -12004,6 +12029,25 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         testBtn.disabled = false;
       }
     });
+
+    if (copyPullBtn) {
+      copyPullBtn.addEventListener('click', async () => {
+        flushPendingInputs();
+        const pullUrl = getRemotePullUrl();
+        if (!pullUrl) return;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(pullUrl);
+            setFeedback('已复制一键索取链接，可发到企业微信群置顶或收藏随时点开', 'ok');
+            onLog('已复制手机端一键索取链接');
+          } else {
+            window.prompt('复制以下链接到企业微信收藏或群公告：', pullUrl);
+          }
+        } catch {
+          window.prompt('复制以下链接到企业微信收藏或群公告：', pullUrl);
+        }
+      });
+    }
 
     dashboardBtn.addEventListener('click', () => {
       flushPendingInputs();

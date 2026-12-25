@@ -27,12 +27,24 @@ import { handleMonitorRequest, checkOfflineDevices, corsHeaders } from './monito
 // Embedded release catalog — update on each release
 // ---------------------------------------------------------------------------
 
-const LATEST_VERSION = '1.5.0';
+const LATEST_VERSION = '1.6.0';
 const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
 const DOWNLOAD_PATH = '/latest.user.js';
 
 /** @type {Record<string, object>} */
 const RELEASES = {
+  '1.6.0': {
+    version: '1.6.0',
+    publishedAt: '2026-12-25T00:00:00Z',
+    downloadUrl: `https://github.com/${GITHUB_REPO}/releases/download/v1.6.0/baifenwang-auto-study.user.js`,
+    changelog: [
+      { type: 'feat', title: '手机端「立即索取」与企业微信一键拉取进度', description: '每条推送底部自动附带可点击「立即索取最新进度」与「实时看板」链接，新增 /pull 手机极简索取页与 /api/v1/monitor/pull 秒回接口' },
+      { type: 'feat', title: '监控看板与弹窗新增一键索取入口', description: '/monitor 看板每台设备卡片新增「立即索取」按钮，配置弹窗支持一键复制手机索取链接发到企业微信收藏/置顶' },
+    ],
+    source: {
+      releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v1.6.0`,
+    },
+  },
   '1.5.0': {
     version: '1.5.0',
     publishedAt: '2026-12-25T00:00:00Z',
@@ -176,8 +188,10 @@ export default {
           releases: '/api/v1/releases/:version',
           download: DOWNLOAD_PATH,
           monitorDashboard: '/monitor',
+          monitorPullPage: '/pull',
           monitorHeartbeat: 'POST /api/v1/monitor/heartbeat',
           monitorNotify: 'POST /api/v1/monitor/notify',
+          monitorPull: 'POST /api/v1/monitor/pull',
           monitorStatus: 'GET /api/v1/monitor/status',
         },
       });

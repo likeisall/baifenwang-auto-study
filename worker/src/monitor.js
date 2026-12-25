@@ -163,6 +163,38 @@ function clampInt(val, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+function formatAgeZh(ageMs) {
+  const sec = Math.max(0, Math.round(ageMs / 1000));
+  if (sec < 10) return '刚刚';
+  if (sec < 60) return `${sec} 秒前`;
+  if (sec < 3600) return `${Math.round(sec / 60)} 分钟前`;
+  return `${(sec / 3600).toFixed(1)} 小时前`;
+}
+
+/**
+ * Build clickable mobile pull & dashboard URLs hosted on this Worker.
+ * @param {string} origin
+ * @param {string} deviceId
+ * @param {Record<string, any>} env
+ * @returns {{ pullUrl: string, dashboardUrl: string }|null}
+ */
+function buildActionLinks(origin, deviceId, env) {
+  const cleanOrigin = String(origin || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(cleanOrigin)) return null;
+
+  const token = typeof env?.MONITOR_TOKEN === 'string' ? env.MONITOR_TOKEN.trim() : '';
+  const pullQs = new URLSearchParams();
+  if (deviceId) pullQs.set('device', deviceId);
+  if (token) pullQs.set('token', token);
+  const pullQuery = pullQs.toString();
+
+  const dashQuery = token ? `?token=${encodeURIComponent(token)}` : '';
+  return {
+    pullUrl: `${cleanOrigin}/pull${pullQuery ? `?${pullQuery}` : ''}`,
+    dashboardUrl: `${cleanOrigin}/monitor${dashQuery}`,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Storage adapter (Cloudflare KV with in-memory fallback)
 // ---------------------------------------------------------------------------
@@ -275,6 +307,10 @@ export async function dispatchNotification(notifyCfg, payload) {
   const body = String(payload.body || '').slice(0, 2000);
   const level = payload.level || 'info';
   const timestamp = payload.timestamp || new Date().toISOString();
+  const links = payload.actionLinks && payload.actionLinks.pullUrl ? payload.actionLinks : null;
+  const mdFooter = links
+    ? `[📲 立即索取最新进度](${links.pullUrl}) ｜ [📊 实时看板](${links.dashboardUrl})`
+    : '';
 
   try {
     if (channel === 'bark') {
@@ -282,15 +318,18 @@ export async function dispatchNotification(notifyCfg, payload) {
       const safe = parseSafeOutboundUrl(cleanUrl);
       if (!safe) return { ok: false, channel, error: 'Bark 地址无效或不安全' };
 
+      const barkBody = {
+        title,
+        body,
+        group: '百分网刷课',
+        level: level === 'error' || level === 'warn' ? 'timeSensitive' : 'active',
+      };
+      if (links?.pullUrl) barkBody.url = links.pullUrl;
+
       const res = await fetch(safe.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({
-          title,
-          body,
-          group: '百分网刷课',
-          level: level === 'error' || level === 'warn' ? 'timeSensitive' : 'active',
-        }),
+        body: JSON.stringify(barkBody),
       });
       return { ok: res.ok, channel, status: res.status, error: res.ok ? undefined : `HTTP ${res.status}` };
     }
@@ -304,7 +343,10 @@ export async function dispatchNotification(notifyCfg, payload) {
       const safe = parseSafeOutboundUrl(apiUrl);
       if (!safe) return { ok: false, channel, error: 'Telegram 地址无效或不安全' };
 
-      const htmlText = `<b>${escapeHtml(title)}</b>\n${escapeHtml(body)}`;
+      const tgFooter = links
+        ? `\n\n<a href="${escapeHtml(links.pullUrl)}">📲 立即索取最新进度</a> ｜ <a href="${escapeHtml(links.dashboardUrl)}">📊 实时看板</a>`
+        : '';
+      const htmlText = `<b>${escapeHtml(title)}</b>\n${escapeHtml(body)}${tgFooter}`;
       const res = await fetch(safe.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -334,7 +376,7 @@ export async function dispatchNotification(notifyCfg, payload) {
             title: { tag: 'plain_text', content: title },
           },
           elements: [
-            { tag: 'markdown', content: body },
+            { tag: 'markdown', content: mdFooter ? `${body}\n\n${mdFooter}` : body },
           ],
         },
       };
@@ -373,7 +415,7 @@ export async function dispatchNotification(notifyCfg, payload) {
           msgtype: 'markdown',
           markdown: {
             title,
-            text: `### ${title}\n\n${body.replace(/\n/g, '  \n')}`,
+            text: `### ${title}\n\n${body.replace(/\n/g, '  \n')}${mdFooter ? `\n\n> ${mdFooter}` : ''}`,
           },
         }),
       });
@@ -390,7 +432,7 @@ export async function dispatchNotification(notifyCfg, payload) {
         body: JSON.stringify({
           msgtype: 'markdown',
           markdown: {
-            content: `### ${title}\n${body}`,
+            content: `### ${title}\n${body}${mdFooter ? `\n\n> ${mdFooter}` : ''}`,
           },
         }),
       });
@@ -407,7 +449,7 @@ export async function dispatchNotification(notifyCfg, payload) {
       const res = await fetch(safe.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({ title, desp: body }),
+        body: JSON.stringify({ title, desp: mdFooter ? `${body}\n\n---\n${mdFooter}` : body }),
       });
       return { ok: res.ok, channel, status: res.status, error: res.ok ? undefined : `HTTP ${res.status}` };
     }
@@ -429,6 +471,7 @@ export async function dispatchNotification(notifyCfg, payload) {
           deviceName: payload.deviceName || '',
           timestamp,
           data: payload.data || {},
+          links: links || undefined,
         }),
       });
       return { ok: res.ok, channel, status: res.status, error: res.ok ? undefined : `HTTP ${res.status}` };
@@ -484,7 +527,7 @@ function toPublicDeviceView(device, now) {
   };
 }
 
-async function handleHeartbeat(request, env) {
+async function handleHeartbeat(request, url, env) {
   let body;
   try {
     body = await request.json();
@@ -508,6 +551,7 @@ async function handleHeartbeat(request, env) {
     ...existing,
     deviceId,
     deviceName: String(body?.deviceName || existing.deviceName || deviceId).trim().slice(0, 60),
+    workerOrigin: url?.origin || existing.workerOrigin || '',
     lastHeartbeatAt: now,
     offlineAlertSent: false, // Reset offline alert flag on fresh heartbeat
     courseId: String(body?.courseId || '').slice(0, 120),
@@ -563,7 +607,7 @@ async function handleHeartbeat(request, env) {
   });
 }
 
-async function handleNotify(request, env) {
+async function handleNotify(request, url, env) {
   let body;
   try {
     body = await request.json();
@@ -585,6 +629,7 @@ async function handleNotify(request, env) {
   const level = String(body?.level || 'info').slice(0, 20);
   const title = String(body?.title || '百分网刷课提醒').slice(0, 120);
   const message = String(body?.body || '').slice(0, 2000);
+  const workerOrigin = url?.origin || existing.workerOrigin || '';
 
   const notifyCfg = resolveNotifyConfig(body?.notifyConfig || existing.notifyConfig, env);
   const delivery = await dispatchNotification(notifyCfg, {
@@ -596,6 +641,7 @@ async function handleNotify(request, env) {
     deviceName: body?.deviceName || existing.deviceName || deviceId,
     timestamp: new Date(now).toISOString(),
     data: body?.data || {},
+    actionLinks: buildActionLinks(workerOrigin, deviceId, env),
   });
 
   // Record alert in device history
@@ -613,6 +659,7 @@ async function handleNotify(request, env) {
     .slice(0, MAX_ALERTS_PER_DEVICE);
 
   existing.deviceName = String(body?.deviceName || existing.deviceName || deviceId).trim().slice(0, 60);
+  if (workerOrigin) existing.workerOrigin = workerOrigin;
   existing.alerts = nextAlerts;
   if (body?.notifyConfig && typeof body.notifyConfig === 'object') {
     existing.notifyConfig = {
@@ -660,6 +707,125 @@ async function handleDeleteDevice(deviceId, env) {
   await storageDelete(env, `${KV_DEVICE_PREFIX}${cleanId}`);
   await unregisterDeviceId(env, cleanId);
   return jsonResp({ ok: true, deleted: cleanId });
+}
+
+/**
+ * Instant pull: read the latest saved KV snapshot for the requested (or most
+ * recently active) device and push a fresh summary to the configured bot channel.
+ */
+async function handlePull(request, url, env) {
+  let reqBody = {};
+  if (request.method === 'POST') {
+    try { reqBody = await request.json(); } catch { reqBody = {}; }
+  }
+
+  const now = Date.now();
+  const requestedId = String(reqBody?.deviceId || url.searchParams.get('device') || '').trim();
+  const skipPush = Boolean(reqBody?.skipPush);
+
+  let rec = null;
+  if (requestedId) {
+    rec = await storageGetJson(env, `${KV_DEVICE_PREFIX}${sanitizeDeviceId(requestedId)}`);
+  }
+
+  if (!rec) {
+    const ids = await listDeviceIds(env);
+    const records = [];
+    for (const id of ids) {
+      const item = await storageGetJson(env, `${KV_DEVICE_PREFIX}${id}`);
+      if (item) records.push(item);
+    }
+    records.sort((a, b) => (b.lastHeartbeatAt || 0) - (a.lastHeartbeatAt || 0));
+    rec = records[0] || null;
+  }
+
+  if (!rec) {
+    return jsonResp({
+      ok: false,
+      error: 'no_device',
+      message: '暂无已上报设备，请先在油猴脚本中开启远程监控并连接当前 Worker。',
+    }, 404);
+  }
+
+  const view = toPublicDeviceView(rec, now);
+  const ageText = formatAgeZh(Math.max(0, now - (rec.lastHeartbeatAt || 0)));
+  const deviceName = view.deviceName;
+  const dq = view.dailyQuota;
+  const dqShort = dq ? `今日 ${dq.completed}/${dq.limit}，剩 ${dq.remaining}` : '';
+
+  const title = view.online
+    ? `📲 最新进度汇报${dqShort ? `（${dqShort}）` : ''} — ${deviceName}`
+    : `📲 最新进度（已离线 ${Math.max(1, Math.round(view.ageSeconds / 60))} 分${dqShort ? ` · ${dqShort}` : ''}）— ${deviceName}`;
+
+  const lines = [
+    view.online
+      ? `状态：在线（${view.autoCourse ? '自动刷课中' : '仅监控'} · 心跳 ${ageText}）`
+      : `状态：⚠️ 已离线（最后心跳 ${ageText}）`,
+    dq
+      ? `今日课时：已完成 ${dq.completed}/${dq.limit} 课时，还剩 ${dq.remaining} 课时${dq.reached ? '（今日已满）' : ''}`
+      : '',
+    view.courseName ? `课程：${view.courseName}` : '',
+    view.currentLesson
+      ? `当前：${view.currentLesson}${view.currentChapter ? `（${view.currentChapter}）` : ''}`
+      : '',
+    `视频播放：${view.videoProgress}%${view.videoPaused ? '（暂停）' : '（播放中）'}`,
+    view.totalLessons > 0
+      ? `课程总进度：${view.completedLessons}/${view.totalLessons} 节${view.remainingMinutes > 0 ? `（预计剩余 ${view.remainingMinutes} 分钟）` : ''}`
+      : '',
+    view.limitSnapshot && view.limitSnapshot.mode !== 'none'
+      ? `单次限额：${view.limitSnapshot.label}${view.limitSnapshot.detail ? `（${view.limitSnapshot.detail}）` : ''}`
+      : '',
+  ].filter(Boolean);
+  const bodyText = lines.join('\n');
+
+  const workerOrigin = url?.origin || rec.workerOrigin || '';
+  if (workerOrigin) rec.workerOrigin = workerOrigin;
+
+  let delivery = { ok: true, channel: 'none', skipped: true };
+  if (!skipPush) {
+    const notifyCfg = resolveNotifyConfig(rec.notifyConfig, env);
+    delivery = await dispatchNotification(notifyCfg, {
+      event: 'manual_pull',
+      level: view.online ? 'info' : 'warn',
+      title,
+      body: bodyText,
+      deviceId: rec.deviceId,
+      deviceName,
+      timestamp: new Date(now).toISOString(),
+      data: {
+        online: view.online,
+        ageSeconds: view.ageSeconds,
+        courseName: view.courseName,
+        currentLesson: view.currentLesson,
+        videoProgress: view.videoProgress,
+        dailyQuota: dq,
+      },
+      actionLinks: buildActionLinks(workerOrigin, rec.deviceId, env),
+    });
+
+    rec.alerts = [
+      {
+        id: `${now}-pull`,
+        event: 'manual_pull',
+        level: view.online ? 'info' : 'warn',
+        title,
+        body: bodyText,
+        at: now,
+        delivered: delivery.ok,
+        channel: delivery.channel,
+      },
+      ...(Array.isArray(rec.alerts) ? rec.alerts : []),
+    ].slice(0, MAX_ALERTS_PER_DEVICE);
+
+    await storagePutJson(env, `${KV_DEVICE_PREFIX}${rec.deviceId}`, rec);
+  }
+
+  return jsonResp({
+    ok: skipPush ? true : delivery.ok,
+    delivery,
+    serverTime: now,
+    device: toPublicDeviceView(rec, now),
+  }, (!skipPush && !delivery.ok) ? 502 : 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +886,7 @@ export async function checkOfflineDevices(env, now = Date.now()) {
         currentLesson: rec.currentLesson,
         dailyQuota: rec.dailyQuota || null,
       },
+      actionLinks: buildActionLinks(rec.workerOrigin, rec.deviceId, env),
     });
 
     rec.offlineAlertSent = true;
@@ -895,6 +1062,34 @@ function renderDashboardHtml(authRequired) {
     loadStatus();
   }
 
+  async function pullDevice(id, btn) {
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '推送中…';
+    try {
+      const headers = Object.assign({ 'Content-Type': 'application/json' }, token ? { 'X-Monitor-Token': token } : {});
+      const res = await fetch('/api/v1/monitor/pull', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ deviceId: id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok !== false) {
+        btn.textContent = '已推送 ✓';
+        metaEl.textContent = '已向 ' + (data.delivery?.channel || '推送渠道') + ' 推送最新进度 · ' + fmtTime(Date.now());
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; loadStatus(); }, 1800);
+      } else {
+        btn.textContent = '推送失败';
+        metaEl.textContent = '索取推送失败: ' + (data.delivery?.error || data.message || ('HTTP ' + res.status));
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2200);
+      }
+    } catch (e) {
+      btn.textContent = '请求异常';
+      metaEl.textContent = '索取请求异常: ' + (e.message || e);
+      setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2200);
+    }
+  }
+
   function renderDevices(list) {
     if (!list.length) {
       devicesEl.innerHTML = '<div class="empty">暂无已上报设备。请在油猴脚本面板中开启「远程监控」并填写当前 Worker 地址。</div>';
@@ -927,6 +1122,7 @@ function renderDashboardHtml(authRequired) {
         + (d.autoCourse ? '<span class="badge tag">自动刷课中</span>' : '')
         + '</div>'
         + '<div class="meta"><span>心跳: ' + relTime(d.ageSeconds) + '</span>'
+        + '<button class="btn" data-pull="' + esc(d.deviceId) + '">📲 立即索取</button>'
         + '<button class="btn btn-danger" data-del="' + esc(d.deviceId) + '">移除</button></div>'
         + '</div>'
         + '<div class="row"><span>课程: <strong>' + esc(d.courseName || '未进入课程') + '</strong></span><span>状态: ' + esc(d.statusText || '-') + '</span></div>'
@@ -943,6 +1139,9 @@ function renderDashboardHtml(authRequired) {
         + '</div>';
     }).join('');
 
+    devicesEl.querySelectorAll('[data-pull]').forEach((btn) => {
+      btn.addEventListener('click', () => pullDevice(btn.getAttribute('data-pull'), btn));
+    });
     devicesEl.querySelectorAll('[data-del]').forEach((btn) => {
       btn.addEventListener('click', () => removeDevice(btn.getAttribute('data-del')));
     });
@@ -963,11 +1162,203 @@ function renderDashboardHtml(authRequired) {
 }
 
 // ---------------------------------------------------------------------------
+// One-tap Mobile Pull Page (/pull — opened directly from WeCom / Bot links)
+// ---------------------------------------------------------------------------
+
+function renderPullHtml(authRequired) {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>立即索取刷课进度 · 百分网助手</title>
+<style>
+  :root {
+    --bg: #11111b; --surface: #1e1e2e; --card: #232336; --border: #313244;
+    --text: #cdd6f4; --sub: #a6adc8; --muted: #7f849c;
+    --blue: #89b4fa; --green: #a6e3a1; --yellow: #f9e2af; --red: #f38ba8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); min-height: 100vh; padding: 16px;
+  }
+  .wrap { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .banner {
+    padding: 12px 14px; border-radius: 12px; font-size: 13px; font-weight: 600;
+    background: rgba(137, 180, 250, 0.14); border: 1px solid rgba(137, 180, 250, 0.35); color: var(--blue);
+  }
+  .banner.ok { background: rgba(166, 227, 161, 0.14); border-color: rgba(166, 227, 161, 0.35); color: var(--green); }
+  .banner.err { background: rgba(243, 139, 168, 0.14); border-color: rgba(243, 139, 168, 0.35); color: var(--red); }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .name { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .badge.on { background: rgba(166, 227, 161, 0.16); color: var(--green); }
+  .badge.off { background: rgba(243, 139, 168, 0.16); color: var(--red); }
+  .badge.tag { background: rgba(137, 180, 250, 0.16); color: var(--blue); }
+  .daily-box {
+    background: var(--card); border: 1px solid rgba(166, 227, 161, 0.3); border-radius: 10px;
+    padding: 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .daily-main { font-size: 15px; font-weight: 700; color: var(--green); }
+  .daily-sub { font-size: 12px; color: var(--sub); }
+  .row { font-size: 13px; color: var(--sub); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .row strong { color: var(--text); }
+  .bar-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--sub); }
+  .bar-track { flex: 1; height: 7px; background: #181825; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--blue); border-radius: 999px; transition: width .3s; }
+  .bar-fill.green { background: var(--green); }
+  .actions { display: flex; flex-direction: column; gap: 10px; }
+  .btn {
+    width: 100%; padding: 12px 14px; border-radius: 10px; font-size: 14px; font-weight: 600;
+    border: 1px solid #45475a; background: #313244; color: var(--text); cursor: pointer;
+    text-align: center; text-decoration: none; display: block;
+  }
+  .btn-primary { background: var(--blue); border-color: var(--blue); color: #11111b; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .auth-box {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px; display: flex; gap: 8px; flex-wrap: wrap;
+  }
+  .auth-box input {
+    flex: 1; min-width: 180px; background: #181825; color: var(--text);
+    border: 1px solid #45475a; border-radius: 8px; padding: 10px; font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="banner" class="banner">正在索取最新刷课进度并推送至机器人…</div>
+  <div class="auth-box" id="auth-box" style="display:${authRequired ? 'flex' : 'none'}">
+    <input type="password" id="token-input" placeholder="输入 MONITOR_TOKEN 访问密钥" />
+    <button class="btn btn-primary" id="btn-auth" style="width:auto;padding:10px 16px;">连接</button>
+  </div>
+  <div id="card"></div>
+  <div class="actions">
+    <button class="btn btn-primary" id="btn-pull">📲 再次立即索取并推送到群</button>
+    <a class="btn" id="btn-dash" href="/monitor">📊 打开完整监控看板</a>
+  </div>
+</div>
+<script>
+  const qs = new URLSearchParams(location.search);
+  const deviceId = qs.get('device') || '';
+  let token = qs.get('token') || localStorage.getItem('bfw_monitor_token') || '';
+  if (qs.get('token')) localStorage.setItem('bfw_monitor_token', token);
+
+  const bannerEl = document.getElementById('banner');
+  const authBox = document.getElementById('auth-box');
+  const tokenInput = document.getElementById('token-input');
+  const cardEl = document.getElementById('card');
+  const pullBtn = document.getElementById('btn-pull');
+  const dashLink = document.getElementById('btn-dash');
+  tokenInput.value = token;
+
+  function updateDashLink() {
+    dashLink.href = token ? ('/monitor?token=' + encodeURIComponent(token)) : '/monitor';
+  }
+  function esc(s) {
+    return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  }
+  function relTime(sec) {
+    if (sec < 10) return '刚刚';
+    if (sec < 60) return sec + ' 秒前';
+    if (sec < 3600) return Math.floor(sec / 60) + ' 分钟前';
+    return (sec / 3600).toFixed(1) + ' 小时前';
+  }
+  function fmtTime(ts) {
+    try { return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }); } catch { return ''; }
+  }
+
+  function renderDevice(d) {
+    if (!d) { cardEl.innerHTML = ''; return; }
+    const dq = d.dailyQuota;
+    const dailyPct = dq && dq.limit > 0 ? Math.min(100, Math.round((dq.completed / dq.limit) * 100)) : 0;
+    const totalPct = d.totalLessons > 0 ? Math.round((d.completedLessons / d.totalLessons) * 100) : 0;
+    const dailyHtml = dq
+      ? '<div class="daily-box">'
+        + '<div class="daily-main">今日已完成 ' + dq.completed + '/' + dq.limit + ' 课时 · 还剩 ' + dq.remaining + ' 课时' + (dq.reached ? '（已满）' : '') + '</div>'
+        + '<div class="bar-row"><div class="bar-track"><div class="bar-fill green" style="width:' + dailyPct + '%"></div></div><span>' + dailyPct + '%</span></div>'
+        + '<div class="daily-sub">' + (dq.date ? esc(dq.date) + ' · ' : '') + (dq.autoStop ? '满额自动停止已开启' : '满额自停已关闭') + '</div>'
+        + '</div>'
+      : '';
+    cardEl.innerHTML = '<div class="card">'
+      + '<div class="head">'
+      + '<div class="name">' + esc(d.deviceName)
+      + '<span class="badge ' + (d.online ? 'on' : 'off') + '">' + (d.online ? '在线' : '离线') + '</span>'
+      + (d.autoCourse ? '<span class="badge tag">刷课中</span>' : '')
+      + '</div>'
+      + '<span style="font-size:12px;color:var(--muted)">心跳: ' + relTime(d.ageSeconds) + '</span>'
+      + '</div>'
+      + dailyHtml
+      + '<div class="row"><span>课程：<strong>' + esc(d.courseName || '未进入课程') + '</strong></span></div>'
+      + '<div class="row"><span>当前：<strong>' + esc(d.currentLesson || '-') + '</strong>' + (d.currentChapter ? '（' + esc(d.currentChapter) + '）' : '') + '</span></div>'
+      + '<div class="row"><span>视频进度：<strong>' + d.videoProgress + '%</strong>' + (d.videoPaused ? '（暂停）' : '（播放中）') + '</span><span>课程总计：<strong>' + d.completedLessons + '/' + d.totalLessons + '</strong> (' + totalPct + '%)</span></div>'
+      + (d.limitSnapshot && d.limitSnapshot.mode !== 'none'
+          ? '<div class="row"><span>单次限额：<strong>' + esc(d.limitSnapshot.label) + '</strong></span><span>' + esc(d.limitSnapshot.detail || '') + '</span></div>'
+          : '')
+      + '</div>';
+  }
+
+  async function triggerPull() {
+    updateDashLink();
+    pullBtn.disabled = true;
+    bannerEl.className = 'banner';
+    bannerEl.textContent = '正在索取最新进度并推送到群…';
+    try {
+      const headers = Object.assign({ 'Content-Type': 'application/json' }, token ? { 'X-Monitor-Token': token } : {});
+      const res = await fetch('/api/v1/monitor/pull', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(deviceId ? { deviceId } : {}),
+      });
+      if (res.status === 401) {
+        authBox.style.display = 'flex';
+        bannerEl.className = 'banner err';
+        bannerEl.textContent = '需要访问密钥（401），请在下方输入 MONITOR_TOKEN';
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      authBox.style.display = 'none';
+      if (data.device) renderDevice(data.device);
+      if (res.ok && data.ok !== false) {
+        bannerEl.className = 'banner ok';
+        bannerEl.textContent = '✅ 已于 ' + fmtTime(data.serverTime || Date.now()) + ' 推送最新进度至 ' + (data.delivery?.channel || '机器人');
+      } else {
+        bannerEl.className = 'banner err';
+        bannerEl.textContent = '⚠️ 推送失败：' + (data.delivery?.error || data.message || ('HTTP ' + res.status));
+      }
+    } catch (e) {
+      bannerEl.className = 'banner err';
+      bannerEl.textContent = '⚠️ 请求失败：' + (e.message || e);
+    } finally {
+      pullBtn.disabled = false;
+    }
+  }
+
+  pullBtn.addEventListener('click', triggerPull);
+  document.getElementById('btn-auth').addEventListener('click', () => {
+    token = tokenInput.value.trim();
+    localStorage.setItem('bfw_monitor_token', token);
+    triggerPull();
+  });
+
+  updateDashLink();
+  triggerPull();
+</script>
+</body>
+</html>`;
+}
+
+// ---------------------------------------------------------------------------
 // Route dispatcher (called from worker/src/index.js)
 // ---------------------------------------------------------------------------
 
 /**
- * Handle `/monitor` and `/api/v1/monitor/*` routes.
+ * Handle `/monitor`, `/pull`, and `/api/v1/monitor/*` routes.
  * Returns `null` if the path does not belong to the monitor subsystem.
  *
  * @param {Request} request
@@ -982,6 +1373,11 @@ export async function handleMonitorRequest(request, url, path, env) {
     return htmlResp(renderDashboardHtml(Boolean(env?.MONITOR_TOKEN)));
   }
 
+  // One-tap mobile pull page (opened directly from WeCom / Bot message link)
+  if (request.method === 'GET' && path === '/pull') {
+    return htmlResp(renderPullHtml(Boolean(env?.MONITOR_TOKEN)));
+  }
+
   if (!path.startsWith('/api/v1/monitor')) return null;
 
   if (!isAuthorized(request, url, env)) {
@@ -989,11 +1385,15 @@ export async function handleMonitorRequest(request, url, path, env) {
   }
 
   if (request.method === 'POST' && path === '/api/v1/monitor/heartbeat') {
-    return handleHeartbeat(request, env);
+    return handleHeartbeat(request, url, env);
   }
 
   if (request.method === 'POST' && path === '/api/v1/monitor/notify') {
-    return handleNotify(request, env);
+    return handleNotify(request, url, env);
+  }
+
+  if ((request.method === 'POST' || request.method === 'GET') && path === '/api/v1/monitor/pull') {
+    return handlePull(request, url, env);
   }
 
   if (request.method === 'GET' && path === '/api/v1/monitor/status') {

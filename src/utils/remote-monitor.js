@@ -154,6 +154,21 @@ export function getRemoteDashboardUrl() {
     : `${endpoint}/monitor`;
 }
 
+/**
+ * Build the one-tap mobile pull URL for the configured Worker endpoint.
+ * Opening this URL on phone immediately displays and pushes the latest progress.
+ * @returns {string}
+ */
+export function getRemotePullUrl() {
+  const endpoint = getEffectiveWorkerEndpoint();
+  if (!endpoint) return '';
+  const qs = new URLSearchParams();
+  qs.set('device', getRemoteDeviceId());
+  const token = String(getSetting('remoteToken', '') || '').trim();
+  if (token) qs.set('token', token);
+  return `${endpoint}/pull?${qs.toString()}`;
+}
+
 function getNotifyConfig() {
   const channel = String(getSetting('remoteNotifyChannel', 'none') || 'none').trim().toLowerCase();
   return {
