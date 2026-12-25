@@ -37,7 +37,13 @@ import {
   updateNodeLimitConfig,
   evaluateNodeLimitOnProgress,
   evaluateNodeLimitOnVideoEnded,
+  getActiveLimitState,
 } from '../utils/study-limit.js';
+import {
+  getDailyQuotaSnapshot,
+  recordDailyCompletedLessons,
+  onDailyQuotaChange,
+} from '../utils/daily-quota.js';
 import {
   suspendFaceAutoForLimit,
   resumeFaceAutoFromLimit,
@@ -127,6 +133,9 @@ let lastLimitReachedSummary = null;
 
 /** @type {boolean} Guard to avoid overwriting limit-reached status in onChange */
 let stoppingByLimit = false;
+
+/** @type {boolean} Guard to avoid re-entrant stop inside recordDailyCompletedLessons */
+let handlingLessonDelta = false;
 
 /** @type {number} Timestamp of last lesson counted via onVideoEnded fallback (when React unavailable) */
 let lastEndedCountAt = 0;
@@ -467,6 +476,12 @@ function activateStudyLimitRun() {
   postLimitStopUntil = 0;
   postLimitAutoPauseCount = 0;
   resumeFaceAutoFromLimit();
+
+  const dailyQuota = getDailyQuotaSnapshot();
+  if (dailyQuota.autoStop && dailyQuota.reached) {
+    handleLimitReached(`已达今日刷课上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`);
+    return;
+  }
 
   if (mode === 'none') {
     stopLimitTimer();
@@ -1038,26 +1053,57 @@ function pushProgress() {
     }
   }
 
-  // Primary lesson counter for study limit: trust Baifenwang's real React
-  // `studyStatus === 3` (100% completed) count rather than raw <video> `ended`
-  // events, which can fire prematurely when browser cache/buffering glitches.
+  // Update progress tracker BEFORE any early return on limit reached so the
+  // current session accurately reflects the final completed lesson too.
+  if (currentSessionId && courseProgress.totalLessons > 0) {
+    updateSession(courseProgress.completedChapters, courseProgress.completedLessons, courseProgress.totalLessons);
+  }
+
+  // Primary lesson counter (daily quota + optional single-run lesson limit):
+  // trust Baifenwang's real React `studyStatus === 3` (100% completed) count
+  // rather than raw <video> `ended` events, which can fire prematurely when
+  // browser cache/buffering glitches.
   if (courseProgress.totalLessons > 0) {
     if (lastReactCompletedLessons !== null
-        && courseProgress.completedLessons > lastReactCompletedLessons
-        && getSetting('autoCourse', false)
-        && getSetting('studyLimitMode', 'none') === 'lessons') {
+        && courseProgress.completedLessons > lastReactCompletedLessons) {
       const delta = courseProgress.completedLessons - lastReactCompletedLessons;
-      const { reached, state } = recordCompletedLessons(delta);
       lastReactCompletedLessons = courseProgress.completedLessons;
-      if (reached) {
+
+      handlingLessonDelta = true;
+      let dailyQuota;
+      try {
+        dailyQuota = recordDailyCompletedLessons(delta);
+      } finally {
+        handlingLessonDelta = false;
+      }
+
+      const autoCourseOn = getSetting('autoCourse', false);
+      const dailyReached = autoCourseOn && dailyQuota.autoStop && dailyQuota.reached;
+
+      let lessonLimitReached = false;
+      let lessonLimitState = null;
+      if (autoCourseOn && getSetting('studyLimitMode', 'none') === 'lessons') {
+        const res = recordCompletedLessons(delta);
+        lessonLimitReached = res.reached;
+        lessonLimitState = res.state;
+      }
+
+      if (dailyReached || lessonLimitReached) {
         const targetLessons = getConfiguredLimitTarget('lessons');
-        handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+        const reason = (dailyReached && lessonLimitReached)
+          ? `已达节数目标（${targetLessons} 节）且已满今日上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+          : (dailyReached
+            ? `已达今日刷课上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+            : `已达节数目标（${targetLessons} 节）`);
+        handleLimitReached(reason);
         return;
       }
-      if (state) {
-        appendLog(`刷课限额进度：已真实完成 ${state.completedLessons}/${state.target} 节`);
+
+      appendLog(`今日课时：已完成 ${dailyQuota.completed}/${dailyQuota.limit} 课时，还剩 ${dailyQuota.remaining} 课时`);
+      if (lessonLimitState) {
+        appendLog(`刷课限额进度：已真实完成 ${lessonLimitState.completedLessons}/${lessonLimitState.target} 节`);
+        pushStudyLimitUI(videoInfo.progress);
       }
-      pushStudyLimitUI(videoInfo.progress);
     } else {
       lastReactCompletedLessons = courseProgress.completedLessons;
     }
@@ -1081,11 +1127,6 @@ function pushProgress() {
     videoPaused: videoInfo.paused,
     autoCourseEnabled: getSetting('autoCourse', false),
   });
-
-  // Update progress tracker with current lesson/chapter counts
-  if (currentSessionId && courseProgress.totalLessons > 0) {
-    updateSession(courseProgress.completedChapters, courseProgress.completedLessons, courseProgress.totalLessons);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1230,7 +1271,13 @@ function onVideoEnded() {
       }
 
       // Lesson genuinely completed or platform moved on — notify remote monitor
-      notifyLessonCompleted(endedLessonName || '当前课时');
+      let activeLimitHint = '';
+      const activeLimitState = getActiveLimitState();
+      if (activeLimitState && activeLimitState.active && activeLimitState.mode === 'lessons') {
+        const remain = Math.max(0, activeLimitState.target - activeLimitState.completedLessons);
+        activeLimitHint = `已完成 ${activeLimitState.completedLessons}/${activeLimitState.target} 节（还剩 ${remain} 节）`;
+      }
+      notifyLessonCompleted(endedLessonName || '当前课时', activeLimitHint);
     }, COURSE_CONFIG.ENDED_SYNC_RECHECK_MS);
     return;
   }
@@ -1246,17 +1293,42 @@ function onVideoEnded() {
     return;
   }
 
-  if (limitMode === 'lessons') {
-    const now = Date.now();
-    if (now - lastEndedCountAt > 3000) {
-      lastEndedCountAt = now;
-      const { reached, state } = recordCompletedLessons(1);
-      if (reached) {
-        const targetLessons = getConfiguredLimitTarget('lessons');
-        handleLimitReached(`已达节数目标（${targetLessons} 节）`);
-        stoppedByLimit = true;
-      } else if (state) {
-        limitHint = `已完成 ${state.completedLessons}/${state.target} 节`;
+  const now = Date.now();
+  if (now - lastEndedCountAt > 3000) {
+    lastEndedCountAt = now;
+
+    handlingLessonDelta = true;
+    let dailyQuota;
+    try {
+      dailyQuota = recordDailyCompletedLessons(1);
+    } finally {
+      handlingLessonDelta = false;
+    }
+
+    const dailyReached = dailyQuota.autoStop && dailyQuota.reached;
+    let lessonLimitReached = false;
+    let lessonLimitState = null;
+
+    if (limitMode === 'lessons') {
+      const res = recordCompletedLessons(1);
+      lessonLimitReached = res.reached;
+      lessonLimitState = res.state;
+    }
+
+    if (dailyReached || lessonLimitReached) {
+      const targetLessons = getConfiguredLimitTarget('lessons');
+      const reason = (dailyReached && lessonLimitReached)
+        ? `已达节数目标（${targetLessons} 节）且已满今日上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+        : (dailyReached
+          ? `已达今日刷课上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+          : `已达节数目标（${targetLessons} 节）`);
+      handleLimitReached(reason);
+      stoppedByLimit = true;
+    } else {
+      appendLog(`今日课时：已完成 ${dailyQuota.completed}/${dailyQuota.limit} 课时，还剩 ${dailyQuota.remaining} 课时`);
+      if (lessonLimitState) {
+        const remain = Math.max(0, lessonLimitState.target - lessonLimitState.completedLessons);
+        limitHint = `已完成 ${lessonLimitState.completedLessons}/${lessonLimitState.target} 节（还剩 ${remain} 节）`;
         appendLog(`刷课限额进度：${limitHint}`);
         pushStudyLimitUI(100);
       }
@@ -1610,3 +1682,10 @@ onChange('studyLimitMode', onStudyLimitSettingChange);
 onChange('studyLimitLessons', onStudyLimitSettingChange);
 onChange('studyLimitMinutes', onStudyLimitSettingChange);
 onChange('studyLimitNodeKey', onStudyLimitSettingChange);
+
+onDailyQuotaChange((quota) => {
+  if (handlingLessonDelta || stoppingByLimit) return;
+  if (running && getSetting('autoCourse', false) && quota.autoStop && quota.reached) {
+    handleLimitReached(`已达今日刷课上限（${quota.completed}/${quota.limit} 课时）`);
+  }
+});

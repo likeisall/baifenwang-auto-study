@@ -8,7 +8,7 @@
  * Reserved for future expansion: auto-course (自动刷课) settings group.
  */
 
-import { SETTINGS_KEY, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from './config.js';
+import { SETTINGS_KEY, STUDY_LIMIT_CONFIG, DAILY_QUOTA_CONFIG, REMOTE_MONITOR_CONFIG } from './config.js';
 import { info, debug, warn } from './utils/logger.js';
 import { getStorageAdapter } from './utils/storage-adapter.js';
 
@@ -39,6 +39,10 @@ const DEFAULTS = {
   studyLimitNodeCourseId: '',
   /** Cached display label for the selected target node (shown before React course tree loads) */
   studyLimitNodeLabel: '',
+  /** Daily maximum lessons quota shown in push notifications and optional auto-stop */
+  dailyLessonLimit: DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS,
+  /** Automatically pause video and stop autoCourse once today's completed lessons reach dailyLessonLimit */
+  dailyLessonAutoStop: true,
   /** Prevent the site from detecting tab-switch / window minimization */
   disableVisibilityCheck: false,
 

@@ -4207,6 +4207,211 @@ export const STYLES = `
     cursor: not-allowed;
   }
 
+  /* ================================================================
+   * Daily Lesson Quota card (每日课时额度)
+   * ================================================================ */
+
+  .bfw-panel .bfw-daily-box {
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color 0.2s;
+  }
+
+  .bfw-panel .bfw-daily-box.is-reached {
+    border-color: rgba(166, 227, 161, 0.45);
+  }
+
+  .bfw-panel .bfw-daily-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-panel .bfw-daily-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .bfw-panel .bfw-daily-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-panel .bfw-daily-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #a6e3a1;
+    flex-shrink: 0;
+  }
+
+  .bfw-panel .bfw-daily-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(137, 180, 250, 0.16);
+    color: #89b4fa;
+    white-space: nowrap;
+  }
+
+  .bfw-panel .bfw-daily-badge.is-reached {
+    background: rgba(166, 227, 161, 0.18);
+    color: #a6e3a1;
+  }
+
+  .bfw-panel .bfw-daily-autostop {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    color: #a6adc8;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+    margin: 0;
+  }
+
+  .bfw-panel .bfw-daily-autostop input[type="checkbox"] {
+    width: 12px;
+    height: 12px;
+    accent-color: #89b4fa;
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .bfw-panel .bfw-daily-bar-track {
+    height: 4px;
+    background: #181825;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .bfw-panel .bfw-daily-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #89b4fa, #a6e3a1);
+    border-radius: 2px;
+    transition: width 0.3s ease;
+  }
+
+  .bfw-panel .bfw-daily-box.is-reached .bfw-daily-bar-fill {
+    background: #a6e3a1;
+  }
+
+  .bfw-panel .bfw-daily-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .bfw-panel .bfw-daily-ctrl-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .bfw-panel .bfw-daily-ctrl-label,
+  .bfw-panel .bfw-daily-ctrl-unit {
+    font-size: 10px;
+    color: #a6adc8;
+    white-space: nowrap;
+  }
+
+  .bfw-panel .bfw-daily-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .bfw-panel .bfw-daily-step-btn {
+    width: 20px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid #45475a;
+    border-radius: 4px;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color 0.15s, color 0.15s, background 0.15s;
+  }
+
+  .bfw-panel .bfw-daily-step-btn:hover:not(:disabled) {
+    border-color: #89b4fa;
+    color: #89b4fa;
+  }
+
+  .bfw-panel .bfw-daily-step-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .bfw-panel .bfw-daily-input {
+    width: 40px;
+    height: 22px;
+    padding: 1px 4px;
+    background: #181825;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 4px;
+    font-size: 11px;
+    text-align: center;
+    outline: none;
+    font-family: inherit;
+    color-scheme: dark;
+  }
+
+  .bfw-panel .bfw-daily-input:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-panel .bfw-daily-detail {
+    font-size: 10px;
+    color: #9399b2;
+    line-height: 1.35;
+  }
+
+  .bfw-rm-daily-banner {
+    margin-top: 2px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(166, 227, 161, 0.08);
+    border: 1px solid rgba(166, 227, 161, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .bfw-rm-daily-text {
+    font-size: 12px;
+    font-weight: 600;
+    color: #a6e3a1;
+  }
+
+  .bfw-rm-daily-sub {
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
   /* ---- Mobile / Narrow Screen Adaptation ---- */
   @media (max-width: 520px) {
     .bfw-rm-overlay {

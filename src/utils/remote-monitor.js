@@ -16,6 +16,12 @@
 
 import { REMOTE_DEVICE_ID_KEY, REMOTE_MONITOR_CONFIG } from '../config.js';
 import { getSetting, onChange } from '../settings.js';
+import {
+  getDailyQuotaSnapshot,
+  formatDailyQuotaLine,
+  formatDailyQuotaShort,
+  onDailyQuotaChange,
+} from './daily-quota.js';
 import { info, debug, warn } from './logger.js';
 
 const VALID_CHANNELS = ['none', 'bark', 'telegram', 'feishu', 'dingtalk', 'wecom', 'serverchan', 'webhook'];
@@ -343,6 +349,7 @@ export async function sendRemoteAlert(event, opts) {
 
   const endpoint = getEffectiveWorkerEndpoint();
   const notifyConfig = getNotifyConfig();
+  const dailyQuota = getDailyQuotaSnapshot();
   const payload = {
     deviceId: getRemoteDeviceId(),
     deviceName: getRemoteDeviceName(),
@@ -350,7 +357,7 @@ export async function sendRemoteAlert(event, opts) {
     level: opts?.level || 'info',
     title: opts?.title || '百分网刷课提醒',
     body: opts?.body || '',
-    data: opts?.data || {},
+    data: { dailyQuota, ...(opts?.data || {}) },
     notifyConfig,
   };
 
@@ -440,6 +447,7 @@ export async function sendHeartbeat(force = false, bypassEnabled = false) {
     faceAutoClick: getSetting('faceAutoClick', true),
     statusText: snapshot.statusText,
     limitSnapshot: snapshot.limitSnapshot,
+    dailyQuota: getDailyQuotaSnapshot(),
     offlineAlertEnabled: getSetting('remoteAlertVideoStuck', true),
     offlineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
     notifyConfig: getNotifyConfig(),
@@ -481,14 +489,16 @@ export async function sendHeartbeat(force = false, bypassEnabled = false) {
 // ---------------------------------------------------------------------------
 
 function buildProgressSummaryLines(extraLines = []) {
+  const quota = getDailyQuotaSnapshot();
   const lines = [
     `设备：${getRemoteDeviceName()}`,
+    formatDailyQuotaLine(quota),
     snapshot.courseName ? `课程：${snapshot.courseName}` : '',
     snapshot.currentLesson
       ? `当前：${snapshot.currentLesson}${snapshot.currentChapter ? `（${snapshot.currentChapter}）` : ''}`
       : '',
     snapshot.totalLessons > 0
-      ? `总进度：${snapshot.completedLessons}/${snapshot.totalLessons} 节${snapshot.remainingMinutes > 0 ? `（预计剩余 ${snapshot.remainingMinutes} 分钟）` : ''}`
+      ? `课程总进度：${snapshot.completedLessons}/${snapshot.totalLessons} 节${snapshot.remainingMinutes > 0 ? `（预计剩余 ${snapshot.remainingMinutes} 分钟）` : ''}`
       : '',
     ...extraLines,
   ];
@@ -496,7 +506,7 @@ function buildProgressSummaryLines(extraLines = []) {
 }
 
 /**
- * Notify when study limit (lessons / minutes / target chapter or lesson node) is reached.
+ * Notify when study limit (lessons / minutes / target chapter or lesson node / daily quota) is reached.
  * @param {string} reasonText
  */
 export function notifyLimitReached(reasonText) {
@@ -506,10 +516,10 @@ export function notifyLimitReached(reasonText) {
 
   sendRemoteAlert('limit_reached', {
     level: 'success',
-    title: `🎯 刷课达标已停止 — ${getRemoteDeviceName()}`,
+    title: `🎯 刷课达标已停止（${formatDailyQuotaShort()}）— ${getRemoteDeviceName()}`,
     body: buildProgressSummaryLines([
       `停止原因：${reasonText}`,
-      '已自动暂停视频并关闭自动刷课与人脸验证。',
+      '已自动暂停视频并关闭自动刷课（过人脸设置已保留）。',
     ]),
     data: { reason: reasonText },
   });
@@ -567,10 +577,10 @@ export function notifyLessonCompleted(lessonName, limitText = '') {
 
   sendRemoteAlert('lesson_done', {
     level: 'info',
-    title: `✅ 已完成一节课 — ${getRemoteDeviceName()}`,
+    title: `✅ 已完成一节课（${formatDailyQuotaShort()}）— ${getRemoteDeviceName()}`,
     body: buildProgressSummaryLines([
       lessonName ? `刚完成：${lessonName}` : '',
-      limitText ? `限额进度：${limitText}` : '',
+      limitText ? `单次限额：${limitText}` : '',
     ]),
     data: { lessonName },
   });
@@ -590,12 +600,12 @@ function sendPeriodicProgressReport() {
   lastReportSentAt = now;
 
   const limitLine = snapshot.limitSnapshot && snapshot.limitSnapshot.mode !== 'none'
-    ? `当前限额：${snapshot.limitSnapshot.label}（${snapshot.limitSnapshot.detail}）`
+    ? `单次限额：${snapshot.limitSnapshot.label}（${snapshot.limitSnapshot.detail}）`
     : '';
 
   sendRemoteAlert('progress_report', {
     level: 'info',
-    title: `📊 定时进度汇报 — ${getRemoteDeviceName()}`,
+    title: `📊 定时进度汇报（${formatDailyQuotaShort()}）— ${getRemoteDeviceName()}`,
     body: buildProgressSummaryLines([
       `视频播放：${snapshot.videoProgress}%${snapshot.videoPaused ? '（暂停）' : '（播放中）'}`,
       limitLine,
@@ -759,5 +769,10 @@ onChange('autoCourse', () => {
     lastReportSentAt = Date.now();
     sendHeartbeat(true);
     restartReportTimer();
+  }
+});
+onDailyQuotaChange(() => {
+  if (getSetting('remoteMonitorEnabled', false)) {
+    sendHeartbeat(true);
   }
 });

@@ -476,6 +476,7 @@ function toPublicDeviceView(device, now) {
     faceAutoClick: Boolean(device.faceAutoClick),
     statusText: device.statusText || '',
     limitSnapshot: device.limitSnapshot || null,
+    dailyQuota: device.dailyQuota || null,
     notifyChannel: device.notifyConfig?.channel || 'none',
     offlineAlertEnabled: Boolean(device.offlineAlertEnabled),
     alerts: Array.isArray(device.alerts) ? device.alerts : [],
@@ -532,6 +533,16 @@ async function handleHeartbeat(request, env) {
           reached: Boolean(body.limitSnapshot.reached),
         }
       : null,
+    dailyQuota: body?.dailyQuota && typeof body.dailyQuota === 'object'
+      ? {
+          date: String(body.dailyQuota.date || '').slice(0, 16),
+          completed: clampInt(body.dailyQuota.completed, 0, 999, 0),
+          limit: clampInt(body.dailyQuota.limit, 1, 99, 8),
+          remaining: clampInt(body.dailyQuota.remaining, 0, 99, 0),
+          reached: Boolean(body.dailyQuota.reached),
+          autoStop: Boolean(body.dailyQuota.autoStop),
+        }
+      : (existing.dailyQuota || null),
     offlineAlertEnabled: body?.offlineAlertEnabled !== false,
     offlineThresholdMin: clampInt(body?.offlineThresholdMin, 1, 60, DEFAULT_OFFLINE_THRESHOLD_MIN),
     notifyConfig,
@@ -685,9 +696,12 @@ export async function checkOfflineDevices(env, now = Date.now()) {
     const elapsedMin = Math.round(ageMs / 60000);
     const lines = [
       `设备「${rec.deviceName || rec.deviceId}」已超过 ${elapsedMin} 分钟未上报心跳（阈值 ${thresholdMin} 分钟）。`,
+      rec.dailyQuota
+        ? `今日课时：已完成 ${rec.dailyQuota.completed}/${rec.dailyQuota.limit} 课时，还剩 ${rec.dailyQuota.remaining} 课时${rec.dailyQuota.reached ? '（今日已满）' : ''}`
+        : '',
       rec.courseName ? `课程：${rec.courseName}` : '',
       rec.currentLesson ? `最后课时：${rec.currentLesson}` : '',
-      rec.totalLessons > 0 ? `总进度：${rec.completedLessons}/${rec.totalLessons} 节` : '',
+      rec.totalLessons > 0 ? `课程总进度：${rec.completedLessons}/${rec.totalLessons} 节` : '',
       '可能原因：浏览器标签页被关闭、电脑休眠或网络断开。',
     ].filter(Boolean);
     const bodyText = lines.join('\n');
@@ -704,6 +718,7 @@ export async function checkOfflineDevices(env, now = Date.now()) {
         ageMinutes: elapsedMin,
         courseName: rec.courseName,
         currentLesson: rec.currentLesson,
+        dailyQuota: rec.dailyQuota || null,
       },
     });
 
@@ -888,6 +903,14 @@ function renderDashboardHtml(authRequired) {
     devicesEl.innerHTML = list.map((d) => {
       const totalPct = d.totalLessons > 0 ? Math.round((d.completedLessons / d.totalLessons) * 100) : 0;
       const chapPct = d.curChapLessons > 0 ? Math.round((d.curChapDone / d.curChapLessons) * 100) : 0;
+      const dq = d.dailyQuota;
+      const dailyPct = dq && dq.limit > 0 ? Math.min(100, Math.round((dq.completed / dq.limit) * 100)) : 0;
+      const dailyHtml = dq
+        ? '<div class="limit-pill">'
+          + '<span>📅 今日课时：<strong>已完成 ' + dq.completed + '/' + dq.limit + '</strong>，还剩 <strong>' + dq.remaining + '</strong> 课时' + (dq.reached ? '（今日已满）' : '') + '</span>'
+          + '<span style="color:var(--sub)">' + (dq.date ? esc(dq.date) + ' · ' : '') + (dq.autoStop ? '满额自停开' : '仅统计') + '</span>'
+          + '</div>'
+        : '';
       const limitHtml = d.limitSnapshot && d.limitSnapshot.mode !== 'none'
         ? '<div class="limit-pill"><span>🎯 ' + esc(d.limitSnapshot.label || '已设限额') + '</span><span style="color:var(--sub)">' + esc(d.limitSnapshot.detail || '') + '</span></div>'
         : '';
@@ -909,9 +932,11 @@ function renderDashboardHtml(authRequired) {
         + '<div class="row"><span>课程: <strong>' + esc(d.courseName || '未进入课程') + '</strong></span><span>状态: ' + esc(d.statusText || '-') + '</span></div>'
         + '<div class="row"><span>当前: <strong>' + esc(d.currentLesson || '-') + '</strong>' + (d.currentChapter ? '（' + esc(d.currentChapter) + '）' : '') + '</span><span>视频: ' + d.videoProgress + '%' + (d.videoPaused ? ' (暂停)' : ' (播放中)') + '</span></div>'
         + '<div class="bar-group">'
+        + (dq ? '<div class="bar-row"><span style="width:42px">今日</span><div class="bar-track"><div class="bar-fill' + (dq.reached ? ' green' : '') + '" style="width:' + dailyPct + '%"></div></div><span style="width:72px;text-align:right">' + dq.completed + '/' + dq.limit + ' (剩' + dq.remaining + ')</span></div>' : '')
         + '<div class="bar-row"><span style="width:42px">本章</span><div class="bar-track"><div class="bar-fill" style="width:' + chapPct + '%"></div></div><span style="width:72px;text-align:right">' + d.curChapDone + '/' + d.curChapLessons + ' (' + chapPct + '%)</span></div>'
         + '<div class="bar-row"><span style="width:42px">总计</span><div class="bar-track"><div class="bar-fill green" style="width:' + totalPct + '%"></div></div><span style="width:72px;text-align:right">' + d.completedLessons + '/' + d.totalLessons + ' (' + totalPct + '%)</span></div>'
         + '</div>'
+        + dailyHtml
         + limitHtml
         + '<details><summary>最近告警 (' + (d.alerts || []).length + ')</summary><div class="list">' + alertsHtml + '</div></details>'
         + '<details><summary>运行日志 (' + (d.recentLogs || []).length + ')</summary><div class="list">' + logsHtml + '</div></details>'

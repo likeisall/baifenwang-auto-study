@@ -33,6 +33,17 @@ export const PROGRESS_TRACKER_KEY = 'bfw_progress';
 // Study limit runtime state storage key (persists across page reloads)
 export const STUDY_LIMIT_STATE_KEY = 'bfw_study_limit_state';
 
+// Daily lesson quota storage key (persists per calendar day YYYY-MM-DD)
+export const DAILY_QUOTA_STATE_KEY = 'bfw_daily_lesson_quota';
+
+// Daily lesson quota (每日刷课上限) defaults and bounds
+export const DAILY_QUOTA_CONFIG = {
+  /** Default daily maximum lessons (Baifenwang platform daily cap is 8) */
+  DEFAULT_MAX_LESSONS: 8,
+  MIN_MAX_LESSONS: 1,
+  MAX_MAX_LESSONS: 99,
+};
+
 // Study limit (单次刷课限额) defaults and bounds
 export const STUDY_LIMIT_CONFIG = {
   /** Default lesson count limit */

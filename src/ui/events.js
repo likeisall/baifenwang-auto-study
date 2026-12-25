@@ -4,9 +4,16 @@
 
 import { addImages, removeImage, clearPool, poolSize, poolCapacity, addImageFromDataURI } from '../pool/image-pool.js';
 import { findVideoElement, captureFrame, isFrameUseful } from '../utils/video-capture.js';
-import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from '../config.js';
+import { IMAGE_POOL_CONFIG, VIDEO_CAPTURE_SELECTORS, STUDY_LIMIT_CONFIG, DAILY_QUOTA_CONFIG, REMOTE_MONITOR_CONFIG } from '../config.js';
 import { getSetting, setSetting, onChange } from '../settings.js';
 import { normalizeLimitValue, formatTargetNodeLabel } from '../utils/study-limit.js';
+import {
+  getDailyQuotaSnapshot,
+  setDailyCompletedLessons,
+  normalizeDailyLimit,
+  normalizeDailyCompleted,
+  onDailyQuotaChange,
+} from '../utils/daily-quota.js';
 import {
   getEffectiveRemoteMode,
   getEffectiveWorkerEndpoint,
@@ -213,11 +220,137 @@ export function bindSettings(panel) {
     }
   });
 
+  // ---- Daily lesson quota controls (default 8 lessons/day + calibration) ----
+  bindDailyQuota(panel);
+
   // ---- Study limit controls (none / lessons / minutes / node) ----
   bindStudyLimit(panel);
 
   // ---- Remote monitoring & push notifications ----
   bindRemoteMonitor(panel);
+}
+
+/**
+ * Bind daily lesson quota progress bar, manual calibration controls,
+ * daily cap input, and auto-stop checkbox.
+ * @param {HTMLElement} panel
+ */
+function bindDailyQuota(panel) {
+  const box = panel.querySelector('#bfw-daily-quota-box');
+  const badgeEl = panel.querySelector('#bfw-daily-badge');
+  const barFill = panel.querySelector('#bfw-daily-bar-fill');
+  const completedEl = panel.querySelector('#bfw-daily-completed');
+  const limitEl = panel.querySelector('#bfw-daily-limit');
+  const decBtn = panel.querySelector('#bfw-daily-dec');
+  const incBtn = panel.querySelector('#bfw-daily-inc');
+  const autoStopEl = panel.querySelector('#bfw-daily-autostop');
+  const detailEl = panel.querySelector('#bfw-daily-detail');
+
+  if (!box || !completedEl || !limitEl || !autoStopEl) return;
+
+  function renderDailyQuota(snapshot = null) {
+    const q = snapshot || getDailyQuotaSnapshot();
+    box.classList.toggle('is-reached', q.reached);
+
+    if (badgeEl) {
+      badgeEl.textContent = q.reached
+        ? `${q.completed}/${q.limit} · 已满`
+        : `${q.completed}/${q.limit} · 剩 ${q.remaining}`;
+      badgeEl.classList.toggle('is-reached', q.reached);
+    }
+
+    if (barFill) {
+      barFill.style.width = `${Math.min(100, Math.max(0, q.pct))}%`;
+    }
+
+    if (document.activeElement !== completedEl) {
+      completedEl.value = String(q.completed);
+    }
+    if (document.activeElement !== limitEl) {
+      limitEl.value = String(q.limit);
+    }
+    autoStopEl.checked = q.autoStop;
+
+    if (decBtn) decBtn.disabled = q.completed <= 0;
+
+    if (detailEl) {
+      detailEl.textContent = q.reached
+        ? (q.autoStop
+          ? `今日 ${q.limit} 课时额度已满（满额自停已开启）· 每日 00:00 清零`
+          : `今日已完成 ${q.completed}/${q.limit} 课时（满额自停已关闭）`)
+        : `今日还剩 ${q.remaining} 课时 · 手机推送与看板均自动附带此进度`;
+    }
+  }
+
+  function commitCompleted() {
+    const clamped = normalizeDailyCompleted(completedEl.value);
+    completedEl.value = String(clamped);
+    const prev = getDailyQuotaSnapshot().completed;
+    const next = setDailyCompletedLessons(clamped);
+    if (next.completed !== prev) {
+      appendLog(`已手动校准今日课时：已完成 ${next.completed}/${next.limit} 课时，还剩 ${next.remaining} 课时`);
+    }
+    renderDailyQuota(next);
+  }
+
+  function commitLimit() {
+    const clamped = normalizeDailyLimit(limitEl.value);
+    limitEl.value = String(clamped);
+    const prev = getSetting('dailyLessonLimit', DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS);
+    if (clamped !== prev) {
+      setSetting('dailyLessonLimit', clamped);
+      const q = getDailyQuotaSnapshot();
+      appendLog(`已更新每日课时上限为 ${q.limit} 课时（今日已完成 ${q.completed}，还剩 ${q.remaining}）`);
+    }
+    renderDailyQuota();
+  }
+
+  if (decBtn) {
+    decBtn.addEventListener('click', () => {
+      const cur = getDailyQuotaSnapshot().completed;
+      const next = setDailyCompletedLessons(Math.max(0, cur - 1));
+      appendLog(`已校准今日课时：已完成 ${next.completed}/${next.limit} 课时，还剩 ${next.remaining} 课时`);
+      renderDailyQuota(next);
+    });
+  }
+
+  if (incBtn) {
+    incBtn.addEventListener('click', () => {
+      const cur = getDailyQuotaSnapshot().completed;
+      const next = setDailyCompletedLessons(cur + 1);
+      appendLog(`已校准今日课时：已完成 ${next.completed}/${next.limit} 课时，还剩 ${next.remaining} 课时`);
+      renderDailyQuota(next);
+    });
+  }
+
+  completedEl.addEventListener('change', commitCompleted);
+  completedEl.addEventListener('blur', commitCompleted);
+  completedEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitCompleted();
+      completedEl.blur();
+    }
+  });
+
+  limitEl.addEventListener('change', commitLimit);
+  limitEl.addEventListener('blur', commitLimit);
+  limitEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitLimit();
+      limitEl.blur();
+    }
+  });
+
+  autoStopEl.addEventListener('change', () => {
+    setSetting('dailyLessonAutoStop', autoStopEl.checked);
+    appendLog(autoStopEl.checked ? '已开启「满今日上限自动停止」' : '已关闭「满今日上限自动停止」（仍会统计并推送进度）');
+    renderDailyQuota();
+  });
+
+  onDailyQuotaChange((snap) => renderDailyQuota(snap));
+  renderDailyQuota();
 }
 
 /**

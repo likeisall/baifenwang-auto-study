@@ -20,7 +20,7 @@
  */
 
 import JSZip from 'jszip';
-import { SCRIPT_VERSION, PROGRESS_TRACKER_KEY, IMAGE_POOL_CONFIG, IMPORT_EXPORT_CONFIG, STUDY_LIMIT_CONFIG, REMOTE_MONITOR_CONFIG } from '../config.js';
+import { SCRIPT_VERSION, PROGRESS_TRACKER_KEY, IMAGE_POOL_CONFIG, IMPORT_EXPORT_CONFIG, STUDY_LIMIT_CONFIG, DAILY_QUOTA_CONFIG, REMOTE_MONITOR_CONFIG } from '../config.js';
 import { getSetting, setSetting } from '../settings.js';
 import { getProgressData, clearAllProgress, reloadProgress } from '../utils/progress-tracker.js';
 import {
@@ -152,6 +152,8 @@ export async function buildBackupBlob(sections, onProgress) {
       studyLimitNodeKey: getSetting('studyLimitNodeKey', ''),
       studyLimitNodeCourseId: getSetting('studyLimitNodeCourseId', ''),
       studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
+      dailyLessonLimit: getSetting('dailyLessonLimit', DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS),
+      dailyLessonAutoStop: getSetting('dailyLessonAutoStop', true),
       disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
       remoteMonitorEnabled: getSetting('remoteMonitorEnabled', false),
       remoteMode: getSetting('remoteMode', 'direct'),
@@ -493,6 +495,7 @@ export async function executeImport(zip, sections, strategies, onProgress) {
         'videoReplace',
         'autoCompare',
         'autoCourse',
+        'dailyLessonAutoStop',
         'disableVisibilityCheck',
         'dynamicWeight',
         'remoteMonitorEnabled',
@@ -519,6 +522,14 @@ export async function executeImport(zip, sections, strategies, onProgress) {
       if (typeof data.studyLimitMinutes === 'number' && Number.isFinite(data.studyLimitMinutes)) {
         const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
         setSetting('studyLimitMinutes', clamped);
+        count++;
+      }
+      if (typeof data.dailyLessonLimit === 'number' && Number.isFinite(data.dailyLessonLimit)) {
+        const clamped = Math.min(
+          DAILY_QUOTA_CONFIG.MAX_MAX_LESSONS,
+          Math.max(DAILY_QUOTA_CONFIG.MIN_MAX_LESSONS, Math.round(data.dailyLessonLimit)),
+        );
+        setSetting('dailyLessonLimit', clamped);
         count++;
       }
       if (typeof data.remoteMode === 'string' && ['direct', 'worker'].includes(data.remoteMode)) {

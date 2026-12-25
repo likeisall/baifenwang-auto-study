@@ -14,6 +14,7 @@
 import { icons } from './icons.js';
 import { REMOTE_MONITOR_CONFIG } from '../config.js';
 import { getSetting, setSetting, onChange } from '../settings.js';
+import { formatDailyQuotaLine, onDailyQuotaChange } from '../utils/daily-quota.js';
 import {
   getEffectiveRemoteMode,
   getRemoteDashboardUrl,
@@ -307,6 +308,11 @@ export function openRemoteMonitorModal(opts = {}) {
               </div>
             </div>
           </div>
+
+          <div class="bfw-rm-daily-banner">
+            <span class="bfw-rm-daily-text" id="bfw-rm-daily-text"></span>
+            <span class="bfw-rm-daily-sub">所有手机推送与 Worker 看板均自动附带已完成与剩余课时（可在主面板微调/校准）</span>
+          </div>
         </div>
       </div>
 
@@ -354,6 +360,7 @@ export function openRemoteMonitorModal(opts = {}) {
   const alertLessonEl = overlay.querySelector('#bfw-rm-alert-lesson');
   const reportChips = overlay.querySelectorAll('.bfw-rm-chip');
   const reportMinEl = overlay.querySelector('#bfw-rm-report-min');
+  const dailyTextEl = overlay.querySelector('#bfw-rm-daily-text');
   const testBtn = overlay.querySelector('#bfw-rm-btn-test');
   const dashboardBtn = overlay.querySelector('#bfw-rm-btn-dashboard');
   const feedbackEl = overlay.querySelector('#bfw-rm-feedback');
@@ -617,6 +624,9 @@ export function openRemoteMonitorModal(opts = {}) {
 
   const unsubs = [
     unsubStatus,
+    onDailyQuotaChange((q) => {
+      if (dailyTextEl) dailyTextEl.textContent = formatDailyQuotaLine(q);
+    }),
     onChange('remoteMonitorEnabled', syncAllFromSettings),
     onChange('remoteMode', syncAllFromSettings),
     onChange('remoteEndpoint', syncAllFromSettings),
@@ -629,6 +639,7 @@ export function openRemoteMonitorModal(opts = {}) {
   };
 
   // Initial render
+  if (dailyTextEl) dailyTextEl.textContent = formatDailyQuotaLine();
   const initialSt = getRemoteConnectionStatus();
   modalBadge.textContent = initialSt.text || '未开启';
   modalBadge.className = `bfw-rm-status-pill${initialSt.state && initialSt.state !== 'idle' ? ` is-${initialSt.state}` : ''}`;

@@ -1202,6 +1202,38 @@ function createPanelDOM() {
             </label>
           </div>
 
+          <div class="bfw-daily-box" id="bfw-daily-quota-box">
+            <div class="bfw-daily-header">
+              <div class="bfw-daily-header-left">
+                <span class="bfw-daily-title">${icons.checkCircle} 今日课时额度</span>
+                <span class="bfw-daily-badge" id="bfw-daily-badge">0/8 · 剩 8</span>
+              </div>
+              <label class="bfw-daily-autostop" title="达到今日上限课时后自动暂停视频并停止自动刷课">
+                <input type="checkbox" id="bfw-daily-autostop" checked />
+                <span>满额自停</span>
+              </label>
+            </div>
+            <div class="bfw-daily-bar-track">
+              <div class="bfw-daily-bar-fill" id="bfw-daily-bar-fill" style="width: 0%"></div>
+            </div>
+            <div class="bfw-daily-controls">
+              <div class="bfw-daily-ctrl-group">
+                <span class="bfw-daily-ctrl-label">今日已完</span>
+                <div class="bfw-daily-stepper">
+                  <button type="button" class="bfw-daily-step-btn" id="bfw-daily-dec" title="减少 1 课时">−</button>
+                  <input type="number" class="bfw-daily-input" id="bfw-daily-completed" min="0" max="999" step="1" value="0" aria-label="今日已完成课时数" />
+                  <button type="button" class="bfw-daily-step-btn" id="bfw-daily-inc" title="增加 1 课时">+</button>
+                </div>
+              </div>
+              <div class="bfw-daily-ctrl-group">
+                <span class="bfw-daily-ctrl-label">每日上限</span>
+                <input type="number" class="bfw-daily-input" id="bfw-daily-limit" min="1" max="99" step="1" value="8" aria-label="每日最多课时数" />
+                <span class="bfw-daily-ctrl-unit">课时</span>
+              </div>
+            </div>
+            <div class="bfw-daily-detail" id="bfw-daily-detail">手机推送与看板均会提示已完成与剩余课时 · 每日 00:00 清零</div>
+          </div>
+
           <div class="bfw-limit-box" id="bfw-limit-box">
             <div class="bfw-limit-header">
               <span class="bfw-limit-title">${icons.clock} 单次刷课限额</span>

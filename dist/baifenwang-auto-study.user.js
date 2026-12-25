@@ -372,6 +372,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // Study limit runtime state storage key (persists across page reloads)
   const STUDY_LIMIT_STATE_KEY = 'bfw_study_limit_state';
 
+  // Daily lesson quota storage key (persists per calendar day YYYY-MM-DD)
+  const DAILY_QUOTA_STATE_KEY = 'bfw_daily_lesson_quota';
+
+  // Daily lesson quota (每日刷课上限) defaults and bounds
+  const DAILY_QUOTA_CONFIG = {
+    /** Default daily maximum lessons (Baifenwang platform daily cap is 8) */
+    DEFAULT_MAX_LESSONS: 8,
+    MIN_MAX_LESSONS: 1,
+    MAX_MAX_LESSONS: 99,
+  };
+
   // Study limit (单次刷课限额) defaults and bounds
   const STUDY_LIMIT_CONFIG = {
     /** Default lesson count limit */
@@ -802,6 +813,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     studyLimitNodeCourseId: '',
     /** Cached display label for the selected target node (shown before React course tree loads) */
     studyLimitNodeLabel: '',
+    /** Daily maximum lessons quota shown in push notifications and optional auto-stop */
+    dailyLessonLimit: DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS,
+    /** Automatically pause video and stop autoCourse once today's completed lessons reach dailyLessonLimit */
+    dailyLessonAutoStop: true,
     /** Prevent the site from detecting tab-switch / window minimization */
     disableVisibilityCheck: false,
 
@@ -845,7 +860,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // ---------------------------------------------------------------------------
 
   /** @type {{ [key: string]: Array<(val: any) => void> }} */
-  const listeners = {};
+  const listeners$1 = {};
 
   /** Runtime state (defaults merged with persisted values after init). */
   const state = { ...DEFAULTS };
@@ -959,8 +974,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     // Fire-and-forget persistence — never block the UI
     saveSettings();
 
-    if (listeners[key]) {
-      listeners[key].forEach((fn) => { try { fn(value); } catch (_) { /* noop */ } });
+    if (listeners$1[key]) {
+      listeners$1[key].forEach((fn) => { try { fn(value); } catch (_) { /* noop */ } });
     }
   }
 
@@ -971,10 +986,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {() => void} Unsubscribe function
    */
   function onChange(key, fn) {
-    if (!listeners[key]) listeners[key] = [];
-    listeners[key].push(fn);
+    if (!listeners$1[key]) listeners$1[key] = [];
+    listeners$1[key].push(fn);
     return () => {
-      listeners[key] = listeners[key].filter((f) => f !== fn);
+      listeners$1[key] = listeners$1[key].filter((f) => f !== fn);
     };
   }
 
@@ -1744,7 +1759,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    */
 
   /** @type {StudyLimitState|null} */
-  let _state = null;
+  let _state$1 = null;
 
   /** Last time `_state` was flushed to localStorage. */
   let _lastPersistAt = 0;
@@ -2118,7 +2133,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     const target = toTargetUnits(mode, limitValue);
-    const existing = _state || readPersistedState();
+    const existing = _state$1 || readPersistedState();
 
     if (existing && existing.active && existing.mode === mode) {
       const ageMs = now - existing.lastTickAt;
@@ -2126,14 +2141,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         // Do NOT credit reload/offline gap time to elapsedSeconds — only real
         // active playback time should count toward the duration budget.
         const next = { ...existing, target, lastTickAt: now };
-        _state = next;
-        writePersistedState(_state);
+        _state$1 = next;
+        writePersistedState(_state$1);
         debug(`StudyLimit: resumed ${mode} run (progress=${mode === 'lessons' ? next.completedLessons : Math.round(next.elapsedSeconds)}/${target})`);
-        return { state: _state, resumed: true, reached: isReached(_state) };
+        return { state: _state$1, resumed: true, reached: isReached(_state$1) };
       }
     }
 
-    _state = {
+    _state$1 = {
       active: true,
       mode,
       target,
@@ -2142,9 +2157,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       startedAt: now,
       lastTickAt: now,
     };
-    writePersistedState(_state);
+    writePersistedState(_state$1);
     debug(`StudyLimit: started new ${mode} run (target=${target})`);
-    return { state: _state, resumed: false, reached: false };
+    return { state: _state$1, resumed: false, reached: false };
   }
 
   /**
@@ -2159,26 +2174,26 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {{ reached: boolean, state: StudyLimitState|null, credited: boolean }}
    */
   function tickLimitTime(now = Date.now(), isActivelyPlaying = true) {
-    if (!_state || !_state.active || _state.mode !== 'minutes') {
-      return { reached: false, state: _state, credited: false };
+    if (!_state$1 || !_state$1.active || _state$1.mode !== 'minutes') {
+      return { reached: false, state: _state$1, credited: false };
     }
 
-    const rawDeltaSec = (now - _state.lastTickAt) / 1000;
+    const rawDeltaSec = (now - _state$1.lastTickAt) / 1000;
     const deltaSec = Math.min(Math.max(0, rawDeltaSec), STUDY_LIMIT_CONFIG.TICK_MAX_DELTA_S);
-    _state.lastTickAt = now;
+    _state$1.lastTickAt = now;
 
     if (!isActivelyPlaying) {
-      return { reached: false, state: _state, credited: false };
+      return { reached: false, state: _state$1, credited: false };
     }
 
-    _state.elapsedSeconds += deltaSec;
+    _state$1.elapsedSeconds += deltaSec;
 
-    const reached = isReached(_state);
+    const reached = isReached(_state$1);
     if (reached || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS) {
-      writePersistedState(_state);
+      writePersistedState(_state$1);
     }
 
-    return { reached, state: _state, credited: deltaSec > 0 };
+    return { reached, state: _state$1, credited: deltaSec > 0 };
   }
 
   /**
@@ -2188,15 +2203,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {{ reached: boolean, state: StudyLimitState|null }}
    */
   function recordCompletedLessons(count = 1) {
-    if (!_state || !_state.active || _state.mode !== 'lessons' || count <= 0) {
-      return { reached: false, state: _state };
+    if (!_state$1 || !_state$1.active || _state$1.mode !== 'lessons' || count <= 0) {
+      return { reached: false, state: _state$1 };
     }
 
-    _state.completedLessons += count;
-    _state.lastTickAt = Date.now();
-    writePersistedState(_state);
+    _state$1.completedLessons += count;
+    _state$1.lastTickAt = Date.now();
+    writePersistedState(_state$1);
 
-    return { reached: isReached(_state), state: _state };
+    return { reached: isReached(_state$1), state: _state$1 };
   }
 
   /**
@@ -2217,8 +2232,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const target = toTargetUnits(mode, limitValue);
 
     // Switching mode restarts from 0
-    if (!_state || !_state.active || _state.mode !== mode) {
-      _state = {
+    if (!_state$1 || !_state$1.active || _state$1.mode !== mode) {
+      _state$1 = {
         active: true,
         mode,
         target,
@@ -2227,15 +2242,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         startedAt: now,
         lastTickAt: now,
       };
-      writePersistedState(_state);
-      return { state: _state, reached: false };
+      writePersistedState(_state$1);
+      return { state: _state$1, reached: false };
     }
 
     // Same mode — preserve accumulated progress and update target
-    _state.target = target;
-    _state.lastTickAt = now;
-    writePersistedState(_state);
-    return { state: _state, reached: isReached(_state) };
+    _state$1.target = target;
+    _state$1.lastTickAt = now;
+    writePersistedState(_state$1);
+    return { state: _state$1, reached: isReached(_state$1) };
   }
 
   // ---------------------------------------------------------------------------
@@ -2272,39 +2287,39 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const targetNode = matchingCatalog ? matchingCatalog.byKey.get(nodeKey) || null : null;
     const resolvedLabel = formatTargetNodeLabel(targetNode, nodeLabel);
 
-    const existing = _state || readPersistedState();
+    const existing = _state$1 || readPersistedState();
     if (existing && existing.active && existing.mode === 'node'
         && existing.courseId === courseId && existing.nodeKey === nodeKey) {
       const ageMs = now - existing.lastTickAt;
       if (ageMs >= 0 && ageMs <= STUDY_LIMIT_CONFIG.RESUME_MAX_AGE_MS) {
-        _state = {
+        _state$1 = {
           ...existing,
           nodeType: targetNode ? targetNode.type : existing.nodeType,
           nodeLabel: resolvedLabel || existing.nodeLabel,
           lastTickAt: now,
         };
-        writePersistedState(_state);
+        writePersistedState(_state$1);
 
         if (matchingCatalog && targetNode) {
           const evalRes = evaluateNodeLimitOnProgress(matchingCatalog, now);
           return {
-            state: _state,
+            state: _state$1,
             resumed: true,
             reached: evalRes.reached,
             reason: evalRes.reason,
-            label: _state.nodeLabel,
+            label: _state$1.nodeLabel,
           };
         }
 
-        debug(`StudyLimit: resumed node run (${_state.nodeLabel || nodeKey})`);
-        return { state: _state, resumed: true, reached: false, reason: null, label: _state.nodeLabel };
+        debug(`StudyLimit: resumed node run (${_state$1.nodeLabel || nodeKey})`);
+        return { state: _state$1, resumed: true, reached: false, reason: null, label: _state$1.nodeLabel };
       }
     }
 
     const wasAtOrBefore = targetNode ? isCurrentAtOrBeforeTarget(matchingCatalog, targetNode) : false;
     const alreadyCompleted = targetNode ? targetNode.completed : false;
 
-    _state = {
+    _state$1 = {
       active: true,
       mode: 'node',
       courseId,
@@ -2317,13 +2332,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       startedAt: now,
       lastTickAt: now,
     };
-    writePersistedState(_state);
+    writePersistedState(_state$1);
 
     // If the target node is already completed AND the player is already strictly past it
     // (or there is no unfinished current lesson left), stop immediately.
     if (targetNode && alreadyCompleted && !wasAtOrBefore) {
       return {
-        state: _state,
+        state: _state$1,
         resumed: false,
         reached: true,
         reason: formatTargetReachedReason(targetNode, resolvedLabel),
@@ -2332,7 +2347,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     debug(`StudyLimit: started new node run (${resolvedLabel || nodeKey})`);
-    return { state: _state, resumed: false, reached: false, reason: null, label: resolvedLabel };
+    return { state: _state$1, resumed: false, reached: false, reason: null, label: resolvedLabel };
   }
 
   /**
@@ -2350,15 +2365,15 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       return { state: null, reached: false, reason: null, label: '', changed: false };
     }
 
-    if (_state && _state.active && _state.mode === 'node'
-        && _state.courseId === nodeConfig.courseId
-        && _state.nodeKey === nodeConfig.nodeKey) {
+    if (_state$1 && _state$1.active && _state$1.mode === 'node'
+        && _state$1.courseId === nodeConfig.courseId
+        && _state$1.nodeKey === nodeConfig.nodeKey) {
       const evalRes = catalog ? evaluateNodeLimitOnProgress(catalog, now) : { reached: false, reason: null };
       return {
-        state: _state,
+        state: _state$1,
         reached: evalRes.reached,
         reason: evalRes.reason,
-        label: _state.nodeLabel || nodeConfig.nodeLabel || '',
+        label: _state$1.nodeLabel || nodeConfig.nodeLabel || '',
         changed: false,
       };
     }
@@ -2383,79 +2398,79 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {{ reached: boolean, reason: string|null, state: StudyLimitState|null }}
    */
   function evaluateNodeLimitOnProgress(catalog, now = Date.now()) {
-    if (!_state || !_state.active || _state.mode !== 'node' || !catalog) {
-      return { reached: false, reason: null, state: _state };
+    if (!_state$1 || !_state$1.active || _state$1.mode !== 'node' || !catalog) {
+      return { reached: false, reason: null, state: _state$1 };
     }
-    if (catalog.courseId !== _state.courseId) {
-      return { reached: false, reason: null, state: _state };
+    if (catalog.courseId !== _state$1.courseId) {
+      return { reached: false, reason: null, state: _state$1 };
     }
 
-    const targetNode = catalog.byKey.get(_state.nodeKey) || null;
+    const targetNode = catalog.byKey.get(_state$1.nodeKey) || null;
     if (!targetNode) {
-      return { reached: false, reason: null, state: _state };
+      return { reached: false, reason: null, state: _state$1 };
     }
 
     let dirty = false;
-    const freshLabel = formatTargetNodeLabel(targetNode, _state.nodeLabel);
-    if (freshLabel && freshLabel !== _state.nodeLabel) {
-      _state.nodeLabel = freshLabel;
+    const freshLabel = formatTargetNodeLabel(targetNode, _state$1.nodeLabel);
+    if (freshLabel && freshLabel !== _state$1.nodeLabel) {
+      _state$1.nodeLabel = freshLabel;
       dirty = true;
     }
-    if (targetNode.type !== _state.nodeType) {
-      _state.nodeType = targetNode.type;
+    if (targetNode.type !== _state$1.nodeType) {
+      _state$1.nodeType = targetNode.type;
       dirty = true;
     }
 
     // Deferred baseline init when React course data wasn't ready during startCourseMonitor()
-    if (!_state.baselineInitialized) {
-      _state.baselineInitialized = true;
-      _state.targetAlreadyCompletedAtStart = targetNode.completed;
-      _state.wasAtOrBeforeTarget = isCurrentAtOrBeforeTarget(catalog, targetNode);
-      _state.lastTickAt = now;
-      writePersistedState(_state);
+    if (!_state$1.baselineInitialized) {
+      _state$1.baselineInitialized = true;
+      _state$1.targetAlreadyCompletedAtStart = targetNode.completed;
+      _state$1.wasAtOrBeforeTarget = isCurrentAtOrBeforeTarget(catalog, targetNode);
+      _state$1.lastTickAt = now;
+      writePersistedState(_state$1);
 
-      if (targetNode.completed && !_state.wasAtOrBeforeTarget) {
+      if (targetNode.completed && !_state$1.wasAtOrBeforeTarget) {
         return {
           reached: true,
-          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-          state: _state,
+          reason: formatTargetReachedReason(targetNode, _state$1.nodeLabel),
+          state: _state$1,
         };
       }
-      return { reached: false, reason: null, state: _state };
+      return { reached: false, reason: null, state: _state$1 };
     }
 
-    if (isCurrentAtOrBeforeTarget(catalog, targetNode) && !_state.wasAtOrBeforeTarget) {
-      _state.wasAtOrBeforeTarget = true;
+    if (isCurrentAtOrBeforeTarget(catalog, targetNode) && !_state$1.wasAtOrBeforeTarget) {
+      _state$1.wasAtOrBeforeTarget = true;
       dirty = true;
     }
 
     // Stop Condition 1: target node was unfinished at start and is now 100% completed in React state
-    if (!_state.targetAlreadyCompletedAtStart && targetNode.completed) {
+    if (!_state$1.targetAlreadyCompletedAtStart && targetNode.completed) {
       return {
         reached: true,
-        reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-        state: _state,
+        reason: formatTargetReachedReason(targetNode, _state$1.nodeLabel),
+        state: _state$1,
       };
     }
 
     // Stop Condition 2: we were playing at/before target and platform moved strictly past target
     // (only when target is genuinely completed or we were replaying an already-completed node)
-    if (_state.wasAtOrBeforeTarget
-        && (targetNode.completed || _state.targetAlreadyCompletedAtStart)
+    if (_state$1.wasAtOrBeforeTarget
+        && (targetNode.completed || _state$1.targetAlreadyCompletedAtStart)
         && isCurrentStrictlyAfterTarget(catalog, targetNode)) {
       return {
         reached: true,
-        reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-        state: _state,
+        reason: formatTargetReachedReason(targetNode, _state$1.nodeLabel),
+        state: _state$1,
       };
     }
 
     if (dirty || now - _lastPersistAt >= STUDY_LIMIT_CONFIG.PERSIST_INTERVAL_MS * 3) {
-      _state.lastTickAt = now;
-      writePersistedState(_state);
+      _state$1.lastTickAt = now;
+      writePersistedState(_state$1);
     }
 
-    return { reached: false, reason: null, state: _state };
+    return { reached: false, reason: null, state: _state$1 };
   }
 
   /**
@@ -2471,42 +2486,42 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * @returns {{ reached: boolean, pendingSync?: boolean, reason: string|null, state: StudyLimitState|null }}
    */
   function evaluateNodeLimitOnVideoEnded(catalog, endedLessonKey = null) {
-    if (!_state || !_state.active || _state.mode !== 'node' || !catalog) {
-      return { reached: false, reason: null, state: _state };
+    if (!_state$1 || !_state$1.active || _state$1.mode !== 'node' || !catalog) {
+      return { reached: false, reason: null, state: _state$1 };
     }
-    if (catalog.courseId !== _state.courseId) {
-      return { reached: false, reason: null, state: _state };
+    if (catalog.courseId !== _state$1.courseId) {
+      return { reached: false, reason: null, state: _state$1 };
     }
 
-    const targetNode = catalog.byKey.get(_state.nodeKey) || null;
+    const targetNode = catalog.byKey.get(_state$1.nodeKey) || null;
     const endedLesson = (endedLessonKey ? catalog.byKey.get(endedLessonKey) : null) || catalog.currentLesson;
     if (!targetNode || !endedLesson || endedLesson.type !== 'lesson') {
-      return { reached: false, reason: null, state: _state };
+      return { reached: false, reason: null, state: _state$1 };
     }
 
     const endedConfirmedNearComplete = endedLesson.completed || (endedLesson.studyRate || 0) >= 98;
 
     if (targetNode.type === 'lesson') {
       if (endedLesson.key === targetNode.key) {
-        if (_state.targetAlreadyCompletedAtStart || endedConfirmedNearComplete) {
+        if (_state$1.targetAlreadyCompletedAtStart || endedConfirmedNearComplete) {
           return {
             reached: true,
-            reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-            state: _state,
+            reason: formatTargetReachedReason(targetNode, _state$1.nodeLabel),
+            state: _state$1,
           };
         }
         // Video ended but Baifenwang progress is still well below 100% — wait for sync check
-        return { reached: false, pendingSync: true, reason: null, state: _state };
+        return { reached: false, pendingSync: true, reason: null, state: _state$1 };
       }
-      return { reached: false, reason: null, state: _state };
+      return { reached: false, reason: null, state: _state$1 };
     }
 
     // Target is a chapter
     if (endedLesson.chapterKey !== targetNode.key || targetNode.lessons.length === 0) {
-      return { reached: false, reason: null, state: _state };
+      return { reached: false, reason: null, state: _state$1 };
     }
 
-    if (!_state.targetAlreadyCompletedAtStart) {
+    if (!_state$1.targetAlreadyCompletedAtStart) {
       // Normal run: if every other lesson in the chapter is already completed,
       // verify this final unfinished lesson is actually at ~100% before stopping.
       const allOthersDone = targetNode.lessons.every(
@@ -2516,11 +2531,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (endedConfirmedNearComplete) {
           return {
             reached: true,
-            reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-            state: _state,
+            reason: formatTargetReachedReason(targetNode, _state$1.nodeLabel),
+            state: _state$1,
           };
         }
-        return { reached: false, pendingSync: true, reason: null, state: _state };
+        return { reached: false, pendingSync: true, reason: null, state: _state$1 };
       }
     } else {
       // Replaying an already-completed chapter: stop after its final lesson finishes.
@@ -2528,20 +2543,20 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (lastLesson && endedLesson.key === lastLesson.key) {
         return {
           reached: true,
-          reason: formatTargetReachedReason(targetNode, _state.nodeLabel),
-          state: _state,
+          reason: formatTargetReachedReason(targetNode, _state$1.nodeLabel),
+          state: _state$1,
         };
       }
     }
 
-    return { reached: false, reason: null, state: _state };
+    return { reached: false, reason: null, state: _state$1 };
   }
 
   /**
    * Clear active and persisted limit state.
    */
   function resetLimitState() {
-    _state = null;
+    _state$1 = null;
     writePersistedState(null);
   }
 
@@ -2550,9 +2565,17 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    * Only refreshes `lastTickAt` (does NOT credit unverified wall-clock time).
    */
   function flushLimitStateSync() {
-    if (!_state || !_state.active) return;
-    _state.lastTickAt = Date.now();
-    writePersistedState(_state);
+    if (!_state$1 || !_state$1.active) return;
+    _state$1.lastTickAt = Date.now();
+    writePersistedState(_state$1);
+  }
+
+  /**
+   * Return current active runtime state (or null).
+   * @returns {StudyLimitState|null}
+   */
+  function getActiveLimitState() {
+    return _state$1;
   }
 
   /**
@@ -2670,7 +2693,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     return {
       mode: 'node',
-      active: Boolean(autoCourseEnabled && _state && _state.active && _state.mode === 'node'),
+      active: Boolean(autoCourseEnabled && _state$1 && _state$1.active && _state$1.mode === 'node'),
       reached: false,
       pct,
       label,
@@ -2743,7 +2766,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const cleanLessons = normalizeLimitValue('lessons', lessonsTarget);
     const cleanMinutes = normalizeLimitValue('minutes', minutesTarget);
 
-    if (!autoCourseEnabled || !_state || !_state.active || _state.mode !== mode) {
+    if (!autoCourseEnabled || !_state$1 || !_state$1.active || _state$1.mode !== mode) {
       const goalText = mode === 'lessons' ? `${cleanLessons} 节课` : `${cleanMinutes} 分钟`;
       return {
         mode,
@@ -2757,8 +2780,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     }
 
     if (mode === 'lessons') {
-      const done = _state.completedLessons;
-      const target = _state.target;
+      const done = _state$1.completedLessons;
+      const target = _state$1.target;
       const remain = Math.max(0, target - done);
       const pct = Math.min(100, Math.round((done / Math.max(target, 1)) * 100));
       return {
@@ -2772,8 +2795,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       };
     }
 
-    const elapsed = _state.elapsedSeconds;
-    const targetSec = _state.target;
+    const elapsed = _state$1.elapsedSeconds;
+    const targetSec = _state$1.target;
     const remainSec = Math.max(0, targetSec - elapsed);
     const pct = Math.min(100, Math.round((elapsed / Math.max(targetSec, 1)) * 100));
     const label = resolvedPausedHint
@@ -8975,6 +8998,211 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     cursor: not-allowed;
   }
 
+  /* ================================================================
+   * Daily Lesson Quota card (每日课时额度)
+   * ================================================================ */
+
+  .bfw-panel .bfw-daily-box {
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    background: #232336;
+    border: 1px solid #313244;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color 0.2s;
+  }
+
+  .bfw-panel .bfw-daily-box.is-reached {
+    border-color: rgba(166, 227, 161, 0.45);
+  }
+
+  .bfw-panel .bfw-daily-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bfw-panel .bfw-daily-header-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .bfw-panel .bfw-daily-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cdd6f4;
+    white-space: nowrap;
+  }
+
+  .bfw-panel .bfw-daily-title .bfw-icon {
+    width: 13px;
+    height: 13px;
+    color: #a6e3a1;
+    flex-shrink: 0;
+  }
+
+  .bfw-panel .bfw-daily-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(137, 180, 250, 0.16);
+    color: #89b4fa;
+    white-space: nowrap;
+  }
+
+  .bfw-panel .bfw-daily-badge.is-reached {
+    background: rgba(166, 227, 161, 0.18);
+    color: #a6e3a1;
+  }
+
+  .bfw-panel .bfw-daily-autostop {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    color: #a6adc8;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+    margin: 0;
+  }
+
+  .bfw-panel .bfw-daily-autostop input[type="checkbox"] {
+    width: 12px;
+    height: 12px;
+    accent-color: #89b4fa;
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .bfw-panel .bfw-daily-bar-track {
+    height: 4px;
+    background: #181825;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .bfw-panel .bfw-daily-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #89b4fa, #a6e3a1);
+    border-radius: 2px;
+    transition: width 0.3s ease;
+  }
+
+  .bfw-panel .bfw-daily-box.is-reached .bfw-daily-bar-fill {
+    background: #a6e3a1;
+  }
+
+  .bfw-panel .bfw-daily-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .bfw-panel .bfw-daily-ctrl-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .bfw-panel .bfw-daily-ctrl-label,
+  .bfw-panel .bfw-daily-ctrl-unit {
+    font-size: 10px;
+    color: #a6adc8;
+    white-space: nowrap;
+  }
+
+  .bfw-panel .bfw-daily-stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .bfw-panel .bfw-daily-step-btn {
+    width: 20px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid #45475a;
+    border-radius: 4px;
+    background: #181825;
+    color: #cdd6f4;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: border-color 0.15s, color 0.15s, background 0.15s;
+  }
+
+  .bfw-panel .bfw-daily-step-btn:hover:not(:disabled) {
+    border-color: #89b4fa;
+    color: #89b4fa;
+  }
+
+  .bfw-panel .bfw-daily-step-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .bfw-panel .bfw-daily-input {
+    width: 40px;
+    height: 22px;
+    padding: 1px 4px;
+    background: #181825;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 4px;
+    font-size: 11px;
+    text-align: center;
+    outline: none;
+    font-family: inherit;
+    color-scheme: dark;
+  }
+
+  .bfw-panel .bfw-daily-input:focus {
+    border-color: #89b4fa;
+  }
+
+  .bfw-panel .bfw-daily-detail {
+    font-size: 10px;
+    color: #9399b2;
+    line-height: 1.35;
+  }
+
+  .bfw-rm-daily-banner {
+    margin-top: 2px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(166, 227, 161, 0.08);
+    border: 1px solid rgba(166, 227, 161, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .bfw-rm-daily-text {
+    font-size: 12px;
+    font-weight: 600;
+    color: #a6e3a1;
+  }
+
+  .bfw-rm-daily-sub {
+    font-size: 11px;
+    color: #a6adc8;
+  }
+
   /* ---- Mobile / Narrow Screen Adaptation ---- */
   @media (max-width: 520px) {
     .bfw-rm-overlay {
@@ -9486,6 +9714,243 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   /**
+   * @file Daily lesson quota tracker — tracks lessons completed per calendar day
+   * against the configurable daily cap (default 8 lessons/day on Baifenwang).
+   *
+   * Persists state synchronously in localStorage keyed by local YYYY-MM-DD so it
+   * survives page reloads, course transitions, and browser restarts, and resets
+   * automatically at local midnight (00:00).
+   */
+
+
+  /**
+   * @typedef {Object} DailyQuotaState
+   * @property {string} date - Local calendar date (YYYY-MM-DD)
+   * @property {number} completed - Lessons completed today
+   * @property {number} updatedAt - Timestamp of last update
+   *
+   * @typedef {Object} DailyQuotaSnapshot
+   * @property {string} date
+   * @property {number} completed
+   * @property {number} limit
+   * @property {number} remaining
+   * @property {boolean} reached
+   * @property {boolean} autoStop
+   * @property {number} pct
+   */
+
+  /** @type {DailyQuotaState|null} */
+  let _state = null;
+
+  /** @type {Array<(snapshot: DailyQuotaSnapshot) => void>} */
+  const listeners = [];
+
+  /**
+   * Format a timestamp as local YYYY-MM-DD.
+   * @param {number} [now=Date.now()]
+   * @returns {string}
+   */
+  function getTodayDateKey(now = Date.now()) {
+    const d = new Date(now);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  /**
+   * Clamp and normalize the daily lesson limit.
+   * @param {*} raw
+   * @returns {number}
+   */
+  function normalizeDailyLimit(raw) {
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS;
+    return Math.min(
+      DAILY_QUOTA_CONFIG.MAX_MAX_LESSONS,
+      Math.max(DAILY_QUOTA_CONFIG.MIN_MAX_LESSONS, Math.round(num)),
+    );
+  }
+
+  /**
+   * Clamp and normalize a completed lesson count (used for manual calibration).
+   * @param {*} raw
+   * @returns {number}
+   */
+  function normalizeDailyCompleted(raw) {
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return 0;
+    return Math.min(999, Math.max(0, Math.round(num)));
+  }
+
+  function readPersisted(today) {
+    try {
+      const raw = localStorage.getItem(DAILY_QUOTA_STATE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || parsed.date !== today) return null;
+      return {
+        date: today,
+        completed: normalizeDailyCompleted(parsed.completed),
+        updatedAt: Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : Date.now(),
+      };
+    } catch (e) {
+      warn('DailyQuota: failed to read persisted state:', e);
+      return null;
+    }
+  }
+
+  function writePersisted(state) {
+    try {
+      localStorage.setItem(DAILY_QUOTA_STATE_KEY, JSON.stringify(state));
+    } catch (e) {
+      warn('DailyQuota: failed to persist state:', e);
+    }
+  }
+
+  /**
+   * Ensure `_state` matches today's local date, auto-resetting at midnight and
+   * seeding from completed sessions already recorded today on first initialization.
+   * @param {number} [now=Date.now()]
+   * @returns {DailyQuotaState}
+   */
+  function ensureTodayState(now = Date.now()) {
+    const today = getTodayDateKey(now);
+    if (_state && _state.date === today) return _state;
+
+    const persisted = readPersisted(today);
+    if (persisted) {
+      _state = persisted;
+      return _state;
+    }
+
+    let seed = 0;
+    try {
+      const todayStats = getTodayStats();
+      if (todayStats && Number.isFinite(todayStats.lessonsCompleted) && todayStats.lessonsCompleted > 0) {
+        seed = normalizeDailyCompleted(todayStats.lessonsCompleted);
+      }
+    } catch { /* progress-tracker may not be initialized yet */ }
+
+    _state = {
+      date: today,
+      completed: seed,
+      updatedAt: now,
+    };
+    writePersisted(_state);
+    return _state;
+  }
+
+  function buildSnapshot(state) {
+    const limit = normalizeDailyLimit(
+      getSetting('dailyLessonLimit', DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS),
+    );
+    const autoStop = Boolean(getSetting('dailyLessonAutoStop', true));
+    const completed = normalizeDailyCompleted(state.completed);
+    const remaining = Math.max(0, limit - completed);
+    const reached = completed >= limit;
+    const pct = Math.min(100, Math.round((completed / Math.max(limit, 1)) * 100));
+
+    return {
+      date: state.date,
+      completed,
+      limit,
+      remaining,
+      reached,
+      autoStop,
+      pct,
+    };
+  }
+
+  function emitChange(now = Date.now()) {
+    const snap = buildSnapshot(ensureTodayState(now));
+    for (const fn of listeners) {
+      try { fn(snap); } catch { /* noop */ }
+    }
+    return snap;
+  }
+
+  /**
+   * Return the latest daily lesson quota snapshot (auto-resets at local midnight).
+   * @param {number} [now=Date.now()]
+   * @returns {DailyQuotaSnapshot}
+   */
+  function getDailyQuotaSnapshot(now = Date.now()) {
+    return buildSnapshot(ensureTodayState(now));
+  }
+
+  /**
+   * Increment today's completed lesson count and persist immediately.
+   * @param {number} [count=1]
+   * @param {number} [now=Date.now()]
+   * @returns {DailyQuotaSnapshot}
+   */
+  function recordDailyCompletedLessons(count = 1, now = Date.now()) {
+    const st = ensureTodayState(now);
+    const delta = Math.max(0, Math.round(Number(count) || 0));
+    if (delta > 0) {
+      st.completed = normalizeDailyCompleted(st.completed + delta);
+      st.updatedAt = now;
+      writePersisted(st);
+      return emitChange(now);
+    }
+    return buildSnapshot(st);
+  }
+
+  /**
+   * Manually set/calibrate today's completed lesson count (e.g. if lessons were
+   * already completed on another device or before installing the script).
+   * @param {number} count
+   * @param {number} [now=Date.now()]
+   * @returns {DailyQuotaSnapshot}
+   */
+  function setDailyCompletedLessons(count, now = Date.now()) {
+    const st = ensureTodayState(now);
+    const next = normalizeDailyCompleted(count);
+    if (st.completed === next) return buildSnapshot(st);
+    st.completed = next;
+    st.updatedAt = now;
+    writePersisted(st);
+    return emitChange(now);
+  }
+
+  /**
+   * Format a full human-readable daily quota summary line for push notifications.
+   * @param {DailyQuotaSnapshot|null} [quota]
+   * @returns {string}
+   */
+  function formatDailyQuotaLine(quota = null) {
+    const q = quota || getDailyQuotaSnapshot();
+    const suffix = q.completed > q.limit
+      ? '（已超今日上限）'
+      : (q.reached ? '（今日已满）' : '');
+    return `今日课时：已完成 ${q.completed}/${q.limit} 课时，还剩 ${q.remaining} 课时${suffix}`;
+  }
+
+  /**
+   * Format a compact daily quota tag for notification titles / badges.
+   * @param {DailyQuotaSnapshot|null} [quota]
+   * @returns {string}
+   */
+  function formatDailyQuotaShort(quota = null) {
+    const q = quota || getDailyQuotaSnapshot();
+    return `今日 ${q.completed}/${q.limit}，剩 ${q.remaining}`;
+  }
+
+  /**
+   * Subscribe to daily quota updates (lesson completion, manual calibration, or setting change).
+   * @param {(snapshot: DailyQuotaSnapshot) => void} fn
+   * @returns {() => void}
+   */
+  function onDailyQuotaChange(fn) {
+    listeners.push(fn);
+    return () => {
+      const idx = listeners.indexOf(fn);
+      if (idx >= 0) listeners.splice(idx, 1);
+    };
+  }
+
+  onChange('dailyLessonLimit', () => emitChange());
+  onChange('dailyLessonAutoStop', () => emitChange());
+
+  /**
    * @file Remote monitoring & push notification client for baifenwang-auto-study.
    *
    * Capabilities:
@@ -9827,6 +10292,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     const endpoint = getEffectiveWorkerEndpoint();
     const notifyConfig = getNotifyConfig();
+    const dailyQuota = getDailyQuotaSnapshot();
     const payload = {
       deviceId: getRemoteDeviceId(),
       deviceName: getRemoteDeviceName(),
@@ -9834,7 +10300,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       level: opts?.level || 'info',
       title: opts?.title || '百分网刷课提醒',
       body: opts?.body || '',
-      data: opts?.data || {},
+      data: { dailyQuota, ...(opts?.data || {}) },
       notifyConfig,
     };
 
@@ -9924,6 +10390,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       faceAutoClick: getSetting('faceAutoClick', true),
       statusText: snapshot.statusText,
       limitSnapshot: snapshot.limitSnapshot,
+      dailyQuota: getDailyQuotaSnapshot(),
       offlineAlertEnabled: getSetting('remoteAlertVideoStuck', true),
       offlineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
       notifyConfig: getNotifyConfig(),
@@ -9965,14 +10432,16 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // ---------------------------------------------------------------------------
 
   function buildProgressSummaryLines(extraLines = []) {
+    const quota = getDailyQuotaSnapshot();
     const lines = [
       `设备：${getRemoteDeviceName()}`,
+      formatDailyQuotaLine(quota),
       snapshot.courseName ? `课程：${snapshot.courseName}` : '',
       snapshot.currentLesson
         ? `当前：${snapshot.currentLesson}${snapshot.currentChapter ? `（${snapshot.currentChapter}）` : ''}`
         : '',
       snapshot.totalLessons > 0
-        ? `总进度：${snapshot.completedLessons}/${snapshot.totalLessons} 节${snapshot.remainingMinutes > 0 ? `（预计剩余 ${snapshot.remainingMinutes} 分钟）` : ''}`
+        ? `课程总进度：${snapshot.completedLessons}/${snapshot.totalLessons} 节${snapshot.remainingMinutes > 0 ? `（预计剩余 ${snapshot.remainingMinutes} 分钟）` : ''}`
         : '',
       ...extraLines,
     ];
@@ -9980,7 +10449,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   /**
-   * Notify when study limit (lessons / minutes / target chapter or lesson node) is reached.
+   * Notify when study limit (lessons / minutes / target chapter or lesson node / daily quota) is reached.
    * @param {string} reasonText
    */
   function notifyLimitReached(reasonText) {
@@ -9990,10 +10459,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     sendRemoteAlert('limit_reached', {
       level: 'success',
-      title: `🎯 刷课达标已停止 — ${getRemoteDeviceName()}`,
+      title: `🎯 刷课达标已停止（${formatDailyQuotaShort()}）— ${getRemoteDeviceName()}`,
       body: buildProgressSummaryLines([
         `停止原因：${reasonText}`,
-        '已自动暂停视频并关闭自动刷课与人脸验证。',
+        '已自动暂停视频并关闭自动刷课（过人脸设置已保留）。',
       ]),
       data: { reason: reasonText },
     });
@@ -10051,10 +10520,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     sendRemoteAlert('lesson_done', {
       level: 'info',
-      title: `✅ 已完成一节课 — ${getRemoteDeviceName()}`,
+      title: `✅ 已完成一节课（${formatDailyQuotaShort()}）— ${getRemoteDeviceName()}`,
       body: buildProgressSummaryLines([
         lessonName ? `刚完成：${lessonName}` : '',
-        limitText ? `限额进度：${limitText}` : '',
+        limitText ? `单次限额：${limitText}` : '',
       ]),
       data: { lessonName },
     });
@@ -10074,12 +10543,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     lastReportSentAt = now;
 
     const limitLine = snapshot.limitSnapshot && snapshot.limitSnapshot.mode !== 'none'
-      ? `当前限额：${snapshot.limitSnapshot.label}（${snapshot.limitSnapshot.detail}）`
+      ? `单次限额：${snapshot.limitSnapshot.label}（${snapshot.limitSnapshot.detail}）`
       : '';
 
     sendRemoteAlert('progress_report', {
       level: 'info',
-      title: `📊 定时进度汇报 — ${getRemoteDeviceName()}`,
+      title: `📊 定时进度汇报（${formatDailyQuotaShort()}）— ${getRemoteDeviceName()}`,
       body: buildProgressSummaryLines([
         `视频播放：${snapshot.videoProgress}%${snapshot.videoPaused ? '（暂停）' : '（播放中）'}`,
         limitLine,
@@ -10232,6 +10701,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       lastReportSentAt = Date.now();
       sendHeartbeat(true);
       restartReportTimer();
+    }
+  });
+  onDailyQuotaChange(() => {
+    if (getSetting('remoteMonitorEnabled', false)) {
+      sendHeartbeat(true);
     }
   });
 
@@ -11248,6 +11722,11 @@ https://github.com/nodeca/pako/blob/main/LICENSE
               </div>
             </div>
           </div>
+
+          <div class="bfw-rm-daily-banner">
+            <span class="bfw-rm-daily-text" id="bfw-rm-daily-text"></span>
+            <span class="bfw-rm-daily-sub">所有手机推送与 Worker 看板均自动附带已完成与剩余课时（可在主面板微调/校准）</span>
+          </div>
         </div>
       </div>
 
@@ -11295,6 +11774,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     const alertLessonEl = overlay.querySelector('#bfw-rm-alert-lesson');
     const reportChips = overlay.querySelectorAll('.bfw-rm-chip');
     const reportMinEl = overlay.querySelector('#bfw-rm-report-min');
+    const dailyTextEl = overlay.querySelector('#bfw-rm-daily-text');
     const testBtn = overlay.querySelector('#bfw-rm-btn-test');
     const dashboardBtn = overlay.querySelector('#bfw-rm-btn-dashboard');
     const feedbackEl = overlay.querySelector('#bfw-rm-feedback');
@@ -11558,6 +12038,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
     const unsubs = [
       unsubStatus,
+      onDailyQuotaChange((q) => {
+        if (dailyTextEl) dailyTextEl.textContent = formatDailyQuotaLine(q);
+      }),
       onChange('remoteMonitorEnabled', syncAllFromSettings),
       onChange('remoteMode', syncAllFromSettings),
       onChange('remoteEndpoint', syncAllFromSettings),
@@ -11570,6 +12053,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     };
 
     // Initial render
+    if (dailyTextEl) dailyTextEl.textContent = formatDailyQuotaLine();
     const initialSt = getRemoteConnectionStatus();
     modalBadge.textContent = initialSt.text || '未开启';
     modalBadge.className = `bfw-rm-status-pill${initialSt.state && initialSt.state !== 'idle' ? ` is-${initialSt.state}` : ''}`;
@@ -11765,11 +12249,137 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     });
 
+    // ---- Daily lesson quota controls (default 8 lessons/day + calibration) ----
+    bindDailyQuota(panel);
+
     // ---- Study limit controls (none / lessons / minutes / node) ----
     bindStudyLimit(panel);
 
     // ---- Remote monitoring & push notifications ----
     bindRemoteMonitor(panel);
+  }
+
+  /**
+   * Bind daily lesson quota progress bar, manual calibration controls,
+   * daily cap input, and auto-stop checkbox.
+   * @param {HTMLElement} panel
+   */
+  function bindDailyQuota(panel) {
+    const box = panel.querySelector('#bfw-daily-quota-box');
+    const badgeEl = panel.querySelector('#bfw-daily-badge');
+    const barFill = panel.querySelector('#bfw-daily-bar-fill');
+    const completedEl = panel.querySelector('#bfw-daily-completed');
+    const limitEl = panel.querySelector('#bfw-daily-limit');
+    const decBtn = panel.querySelector('#bfw-daily-dec');
+    const incBtn = panel.querySelector('#bfw-daily-inc');
+    const autoStopEl = panel.querySelector('#bfw-daily-autostop');
+    const detailEl = panel.querySelector('#bfw-daily-detail');
+
+    if (!box || !completedEl || !limitEl || !autoStopEl) return;
+
+    function renderDailyQuota(snapshot = null) {
+      const q = snapshot || getDailyQuotaSnapshot();
+      box.classList.toggle('is-reached', q.reached);
+
+      if (badgeEl) {
+        badgeEl.textContent = q.reached
+          ? `${q.completed}/${q.limit} · 已满`
+          : `${q.completed}/${q.limit} · 剩 ${q.remaining}`;
+        badgeEl.classList.toggle('is-reached', q.reached);
+      }
+
+      if (barFill) {
+        barFill.style.width = `${Math.min(100, Math.max(0, q.pct))}%`;
+      }
+
+      if (document.activeElement !== completedEl) {
+        completedEl.value = String(q.completed);
+      }
+      if (document.activeElement !== limitEl) {
+        limitEl.value = String(q.limit);
+      }
+      autoStopEl.checked = q.autoStop;
+
+      if (decBtn) decBtn.disabled = q.completed <= 0;
+
+      if (detailEl) {
+        detailEl.textContent = q.reached
+          ? (q.autoStop
+            ? `今日 ${q.limit} 课时额度已满（满额自停已开启）· 每日 00:00 清零`
+            : `今日已完成 ${q.completed}/${q.limit} 课时（满额自停已关闭）`)
+          : `今日还剩 ${q.remaining} 课时 · 手机推送与看板均自动附带此进度`;
+      }
+    }
+
+    function commitCompleted() {
+      const clamped = normalizeDailyCompleted(completedEl.value);
+      completedEl.value = String(clamped);
+      const prev = getDailyQuotaSnapshot().completed;
+      const next = setDailyCompletedLessons(clamped);
+      if (next.completed !== prev) {
+        appendLog(`已手动校准今日课时：已完成 ${next.completed}/${next.limit} 课时，还剩 ${next.remaining} 课时`);
+      }
+      renderDailyQuota(next);
+    }
+
+    function commitLimit() {
+      const clamped = normalizeDailyLimit(limitEl.value);
+      limitEl.value = String(clamped);
+      const prev = getSetting('dailyLessonLimit', DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS);
+      if (clamped !== prev) {
+        setSetting('dailyLessonLimit', clamped);
+        const q = getDailyQuotaSnapshot();
+        appendLog(`已更新每日课时上限为 ${q.limit} 课时（今日已完成 ${q.completed}，还剩 ${q.remaining}）`);
+      }
+      renderDailyQuota();
+    }
+
+    if (decBtn) {
+      decBtn.addEventListener('click', () => {
+        const cur = getDailyQuotaSnapshot().completed;
+        const next = setDailyCompletedLessons(Math.max(0, cur - 1));
+        appendLog(`已校准今日课时：已完成 ${next.completed}/${next.limit} 课时，还剩 ${next.remaining} 课时`);
+        renderDailyQuota(next);
+      });
+    }
+
+    if (incBtn) {
+      incBtn.addEventListener('click', () => {
+        const cur = getDailyQuotaSnapshot().completed;
+        const next = setDailyCompletedLessons(cur + 1);
+        appendLog(`已校准今日课时：已完成 ${next.completed}/${next.limit} 课时，还剩 ${next.remaining} 课时`);
+        renderDailyQuota(next);
+      });
+    }
+
+    completedEl.addEventListener('change', commitCompleted);
+    completedEl.addEventListener('blur', commitCompleted);
+    completedEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitCompleted();
+        completedEl.blur();
+      }
+    });
+
+    limitEl.addEventListener('change', commitLimit);
+    limitEl.addEventListener('blur', commitLimit);
+    limitEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitLimit();
+        limitEl.blur();
+      }
+    });
+
+    autoStopEl.addEventListener('change', () => {
+      setSetting('dailyLessonAutoStop', autoStopEl.checked);
+      appendLog(autoStopEl.checked ? '已开启「满今日上限自动停止」' : '已关闭「满今日上限自动停止」（仍会统计并推送进度）');
+      renderDailyQuota();
+    });
+
+    onDailyQuotaChange((snap) => renderDailyQuota(snap));
+    renderDailyQuota();
   }
 
   /**
@@ -13998,6 +14608,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         studyLimitNodeKey: getSetting('studyLimitNodeKey', ''),
         studyLimitNodeCourseId: getSetting('studyLimitNodeCourseId', ''),
         studyLimitNodeLabel: getSetting('studyLimitNodeLabel', ''),
+        dailyLessonLimit: getSetting('dailyLessonLimit', DAILY_QUOTA_CONFIG.DEFAULT_MAX_LESSONS),
+        dailyLessonAutoStop: getSetting('dailyLessonAutoStop', true),
         disableVisibilityCheck: getSetting('disableVisibilityCheck', false),
         remoteMonitorEnabled: getSetting('remoteMonitorEnabled', false),
         remoteMode: getSetting('remoteMode', 'direct'),
@@ -14339,6 +14951,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
           'videoReplace',
           'autoCompare',
           'autoCourse',
+          'dailyLessonAutoStop',
           'disableVisibilityCheck',
           'dynamicWeight',
           'remoteMonitorEnabled',
@@ -14365,6 +14978,14 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         if (typeof data.studyLimitMinutes === 'number' && Number.isFinite(data.studyLimitMinutes)) {
           const clamped = Math.min(STUDY_LIMIT_CONFIG.MAX_MINUTES, Math.max(STUDY_LIMIT_CONFIG.MIN_MINUTES, Math.round(data.studyLimitMinutes)));
           setSetting('studyLimitMinutes', clamped);
+          count++;
+        }
+        if (typeof data.dailyLessonLimit === 'number' && Number.isFinite(data.dailyLessonLimit)) {
+          const clamped = Math.min(
+            DAILY_QUOTA_CONFIG.MAX_MAX_LESSONS,
+            Math.max(DAILY_QUOTA_CONFIG.MIN_MAX_LESSONS, Math.round(data.dailyLessonLimit)),
+          );
+          setSetting('dailyLessonLimit', clamped);
           count++;
         }
         if (typeof data.remoteMode === 'string' && ['direct', 'worker'].includes(data.remoteMode)) {
@@ -15843,6 +16464,38 @@ https://github.com/nodeca/pako/blob/main/LICENSE
               <input type="checkbox" class="bfw-toggle-input" id="bfw-toggle-auto-course" />
               <span class="bfw-toggle-slider"></span>
             </label>
+          </div>
+
+          <div class="bfw-daily-box" id="bfw-daily-quota-box">
+            <div class="bfw-daily-header">
+              <div class="bfw-daily-header-left">
+                <span class="bfw-daily-title">${icons.checkCircle} 今日课时额度</span>
+                <span class="bfw-daily-badge" id="bfw-daily-badge">0/8 · 剩 8</span>
+              </div>
+              <label class="bfw-daily-autostop" title="达到今日上限课时后自动暂停视频并停止自动刷课">
+                <input type="checkbox" id="bfw-daily-autostop" checked />
+                <span>满额自停</span>
+              </label>
+            </div>
+            <div class="bfw-daily-bar-track">
+              <div class="bfw-daily-bar-fill" id="bfw-daily-bar-fill" style="width: 0%"></div>
+            </div>
+            <div class="bfw-daily-controls">
+              <div class="bfw-daily-ctrl-group">
+                <span class="bfw-daily-ctrl-label">今日已完</span>
+                <div class="bfw-daily-stepper">
+                  <button type="button" class="bfw-daily-step-btn" id="bfw-daily-dec" title="减少 1 课时">−</button>
+                  <input type="number" class="bfw-daily-input" id="bfw-daily-completed" min="0" max="999" step="1" value="0" aria-label="今日已完成课时数" />
+                  <button type="button" class="bfw-daily-step-btn" id="bfw-daily-inc" title="增加 1 课时">+</button>
+                </div>
+              </div>
+              <div class="bfw-daily-ctrl-group">
+                <span class="bfw-daily-ctrl-label">每日上限</span>
+                <input type="number" class="bfw-daily-input" id="bfw-daily-limit" min="1" max="99" step="1" value="8" aria-label="每日最多课时数" />
+                <span class="bfw-daily-ctrl-unit">课时</span>
+              </div>
+            </div>
+            <div class="bfw-daily-detail" id="bfw-daily-detail">手机推送与看板均会提示已完成与剩余课时 · 每日 00:00 清零</div>
           </div>
 
           <div class="bfw-limit-box" id="bfw-limit-box">
@@ -19219,6 +19872,9 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   /** @type {boolean} Guard to avoid overwriting limit-reached status in onChange */
   let stoppingByLimit = false;
 
+  /** @type {boolean} Guard to avoid re-entrant stop inside recordDailyCompletedLessons */
+  let handlingLessonDelta = false;
+
   /** @type {number} Timestamp of last lesson counted via onVideoEnded fallback (when React unavailable) */
   let lastEndedCountAt = 0;
 
@@ -19558,6 +20214,12 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     postLimitStopUntil = 0;
     postLimitAutoPauseCount = 0;
     resumeFaceAutoFromLimit();
+
+    const dailyQuota = getDailyQuotaSnapshot();
+    if (dailyQuota.autoStop && dailyQuota.reached) {
+      handleLimitReached(`已达今日刷课上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`);
+      return;
+    }
 
     if (mode === 'none') {
       stopLimitTimer();
@@ -20129,26 +20791,57 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       }
     }
 
-    // Primary lesson counter for study limit: trust Baifenwang's real React
-    // `studyStatus === 3` (100% completed) count rather than raw <video> `ended`
-    // events, which can fire prematurely when browser cache/buffering glitches.
+    // Update progress tracker BEFORE any early return on limit reached so the
+    // current session accurately reflects the final completed lesson too.
+    if (currentSessionId && courseProgress.totalLessons > 0) {
+      updateSession(courseProgress.completedChapters, courseProgress.completedLessons, courseProgress.totalLessons);
+    }
+
+    // Primary lesson counter (daily quota + optional single-run lesson limit):
+    // trust Baifenwang's real React `studyStatus === 3` (100% completed) count
+    // rather than raw <video> `ended` events, which can fire prematurely when
+    // browser cache/buffering glitches.
     if (courseProgress.totalLessons > 0) {
       if (lastReactCompletedLessons !== null
-          && courseProgress.completedLessons > lastReactCompletedLessons
-          && getSetting('autoCourse', false)
-          && getSetting('studyLimitMode', 'none') === 'lessons') {
+          && courseProgress.completedLessons > lastReactCompletedLessons) {
         const delta = courseProgress.completedLessons - lastReactCompletedLessons;
-        const { reached, state } = recordCompletedLessons(delta);
         lastReactCompletedLessons = courseProgress.completedLessons;
-        if (reached) {
+
+        handlingLessonDelta = true;
+        let dailyQuota;
+        try {
+          dailyQuota = recordDailyCompletedLessons(delta);
+        } finally {
+          handlingLessonDelta = false;
+        }
+
+        const autoCourseOn = getSetting('autoCourse', false);
+        const dailyReached = autoCourseOn && dailyQuota.autoStop && dailyQuota.reached;
+
+        let lessonLimitReached = false;
+        let lessonLimitState = null;
+        if (autoCourseOn && getSetting('studyLimitMode', 'none') === 'lessons') {
+          const res = recordCompletedLessons(delta);
+          lessonLimitReached = res.reached;
+          lessonLimitState = res.state;
+        }
+
+        if (dailyReached || lessonLimitReached) {
           const targetLessons = getConfiguredLimitTarget('lessons');
-          handleLimitReached(`已达节数目标（${targetLessons} 节）`);
+          const reason = (dailyReached && lessonLimitReached)
+            ? `已达节数目标（${targetLessons} 节）且已满今日上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+            : (dailyReached
+              ? `已达今日刷课上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+              : `已达节数目标（${targetLessons} 节）`);
+          handleLimitReached(reason);
           return;
         }
-        if (state) {
-          appendLog(`刷课限额进度：已真实完成 ${state.completedLessons}/${state.target} 节`);
+
+        appendLog(`今日课时：已完成 ${dailyQuota.completed}/${dailyQuota.limit} 课时，还剩 ${dailyQuota.remaining} 课时`);
+        if (lessonLimitState) {
+          appendLog(`刷课限额进度：已真实完成 ${lessonLimitState.completedLessons}/${lessonLimitState.target} 节`);
+          pushStudyLimitUI(videoInfo.progress);
         }
-        pushStudyLimitUI(videoInfo.progress);
       } else {
         lastReactCompletedLessons = courseProgress.completedLessons;
       }
@@ -20172,11 +20865,6 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       videoPaused: videoInfo.paused,
       autoCourseEnabled: getSetting('autoCourse', false),
     });
-
-    // Update progress tracker with current lesson/chapter counts
-    if (currentSessionId && courseProgress.totalLessons > 0) {
-      updateSession(courseProgress.completedChapters, courseProgress.completedLessons, courseProgress.totalLessons);
-    }
   }
 
   // ---------------------------------------------------------------------------
@@ -20321,7 +21009,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
         }
 
         // Lesson genuinely completed or platform moved on — notify remote monitor
-        notifyLessonCompleted(endedLessonName || '当前课时');
+        let activeLimitHint = '';
+        const activeLimitState = getActiveLimitState();
+        if (activeLimitState && activeLimitState.active && activeLimitState.mode === 'lessons') {
+          const remain = Math.max(0, activeLimitState.target - activeLimitState.completedLessons);
+          activeLimitHint = `已完成 ${activeLimitState.completedLessons}/${activeLimitState.target} 节（还剩 ${remain} 节）`;
+        }
+        notifyLessonCompleted(endedLessonName || '当前课时', activeLimitHint);
       }, COURSE_CONFIG.ENDED_SYNC_RECHECK_MS);
       return;
     }
@@ -20337,17 +21031,42 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       return;
     }
 
-    if (limitMode === 'lessons') {
-      const now = Date.now();
-      if (now - lastEndedCountAt > 3000) {
-        lastEndedCountAt = now;
-        const { reached, state } = recordCompletedLessons(1);
-        if (reached) {
-          const targetLessons = getConfiguredLimitTarget('lessons');
-          handleLimitReached(`已达节数目标（${targetLessons} 节）`);
-          stoppedByLimit = true;
-        } else if (state) {
-          limitHint = `已完成 ${state.completedLessons}/${state.target} 节`;
+    const now = Date.now();
+    if (now - lastEndedCountAt > 3000) {
+      lastEndedCountAt = now;
+
+      handlingLessonDelta = true;
+      let dailyQuota;
+      try {
+        dailyQuota = recordDailyCompletedLessons(1);
+      } finally {
+        handlingLessonDelta = false;
+      }
+
+      const dailyReached = dailyQuota.autoStop && dailyQuota.reached;
+      let lessonLimitReached = false;
+      let lessonLimitState = null;
+
+      if (limitMode === 'lessons') {
+        const res = recordCompletedLessons(1);
+        lessonLimitReached = res.reached;
+        lessonLimitState = res.state;
+      }
+
+      if (dailyReached || lessonLimitReached) {
+        const targetLessons = getConfiguredLimitTarget('lessons');
+        const reason = (dailyReached && lessonLimitReached)
+          ? `已达节数目标（${targetLessons} 节）且已满今日上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+          : (dailyReached
+            ? `已达今日刷课上限（${dailyQuota.completed}/${dailyQuota.limit} 课时）`
+            : `已达节数目标（${targetLessons} 节）`);
+        handleLimitReached(reason);
+        stoppedByLimit = true;
+      } else {
+        appendLog(`今日课时：已完成 ${dailyQuota.completed}/${dailyQuota.limit} 课时，还剩 ${dailyQuota.remaining} 课时`);
+        if (lessonLimitState) {
+          const remain = Math.max(0, lessonLimitState.target - lessonLimitState.completedLessons);
+          limitHint = `已完成 ${lessonLimitState.completedLessons}/${lessonLimitState.target} 节（还剩 ${remain} 节）`;
           appendLog(`刷课限额进度：${limitHint}`);
           pushStudyLimitUI(100);
         }
@@ -20636,6 +21355,13 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   onChange('studyLimitLessons', onStudyLimitSettingChange);
   onChange('studyLimitMinutes', onStudyLimitSettingChange);
   onChange('studyLimitNodeKey', onStudyLimitSettingChange);
+
+  onDailyQuotaChange((quota) => {
+    if (handlingLessonDelta || stoppingByLimit) return;
+    if (running && getSetting('autoCourse', false) && quota.autoStop && quota.reached) {
+      handleLimitReached(`已达今日刷课上限（${quota.completed}/${quota.limit} 课时）`);
+    }
+  });
 
   /**
    * @file Main entry point for baifenwang-auto-study userscript.
