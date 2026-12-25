@@ -1,7 +1,7 @@
 {
   "name": "百分网自动刷课助手",
   "namespace": "https://github.com/likeisall/baifenwang-auto-study",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "自动完成百分网人脸验证与课程播放，支持防切屏检测、刷课限额、远程监控推送与人脸图片管理",
   "author": "likeisall",
   "license": "MIT",

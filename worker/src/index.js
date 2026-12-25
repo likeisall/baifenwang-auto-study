@@ -27,12 +27,24 @@ import { handleMonitorRequest, checkOfflineDevices, corsHeaders } from './monito
 // Embedded release catalog — update on each release
 // ---------------------------------------------------------------------------
 
-const LATEST_VERSION = '1.4.0';
+const LATEST_VERSION = '1.5.0';
 const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
 const DOWNLOAD_PATH = '/latest.user.js';
 
 /** @type {Record<string, object>} */
 const RELEASES = {
+  '1.5.0': {
+    version: '1.5.0',
+    publishedAt: '2026-12-25T00:00:00Z',
+    downloadUrl: `https://github.com/${GITHUB_REPO}/releases/download/v1.5.0/baifenwang-auto-study.user.js`,
+    changelog: [
+      { type: 'feat', title: '每日课时额度（默认 8 课时）与满额自停', description: '按自然日自动统计今日已完成与剩余课时，支持手动校准、自定义每日上限及满额自动停止刷课' },
+      { type: 'feat', title: '手机推送与看板全面附带今日课时进度', description: '所有手机通知（每节完成、定时汇报、达标停止、异常/离线告警、测试推送）与 Worker 看板均显示今日已完成/剩余课时' },
+    ],
+    source: {
+      releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v1.5.0`,
+    },
+  },
   '1.4.0': {
     version: '1.4.0',
     publishedAt: '2026-12-24T00:00:00Z',

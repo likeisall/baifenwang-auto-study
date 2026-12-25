@@ -6,7 +6,7 @@
 
 // Script metadata
 export const SCRIPT_NAME = '百分网自动刷课助手';
-export const SCRIPT_VERSION = '1.4.0';
+export const SCRIPT_VERSION = '1.5.0';
 export const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const GREASYFORK_URL = '';

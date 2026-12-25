@@ -1,6 +1,6 @@
 # 百分网自动刷课助手
 
-[![Version](https://img.shields.io/badge/version-1.4.0-blue)](https://github.com/likeisall/baifenwang-auto-study/releases)
+[![Version](https://img.shields.io/badge/version-1.5.0-blue)](https://github.com/likeisall/baifenwang-auto-study/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Install](https://img.shields.io/badge/Install-直接安装-orange)](https://raw.githubusercontent.com/likeisall/baifenwang-auto-study/master/dist/baifenwang-auto-study.user.js)
 
