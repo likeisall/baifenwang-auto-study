@@ -73,7 +73,7 @@ export const REMOTE_DEVICE_ID_KEY = 'bfw_remote_device_id';
 // Remote monitoring & push notification defaults and bounds
 export const REMOTE_MONITOR_CONFIG = {
   /** Heartbeat upload interval to Cloudflare Worker (ms) */
-  HEARTBEAT_INTERVAL_MS: 60 * 1000,
+  HEARTBEAT_INTERVAL_MS: 5 * 60 * 1000,
   /** Minimum interval between triggered heartbeats (ms) */
   HEARTBEAT_MIN_GAP_MS: 10 * 1000,
   /** Seconds without video currentTime advancing before firing stuck alert */
@@ -85,8 +85,8 @@ export const REMOTE_MONITOR_CONFIG = {
   MIN_REPORT_INTERVAL_MIN: 0,
   MAX_REPORT_INTERVAL_MIN: 240,
   /** Default Worker offline alert threshold in minutes */
-  DEFAULT_OFFLINE_THRESHOLD_MIN: 3,
-  MIN_OFFLINE_THRESHOLD_MIN: 2,
+  DEFAULT_OFFLINE_THRESHOLD_MIN: 15,
+  MIN_OFFLINE_THRESHOLD_MIN: 12,
   MAX_OFFLINE_THRESHOLD_MIN: 60,
   /** Max recent log lines included in heartbeat payload */
   MAX_LOG_LINES: 20,

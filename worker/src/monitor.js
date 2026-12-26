@@ -24,7 +24,9 @@ const DEVICE_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const MAX_DEVICES = 30;
 const MAX_ALERTS_PER_DEVICE = 25;
 const MAX_LOGS_PER_DEVICE = 25;
-const DEFAULT_OFFLINE_THRESHOLD_MIN = 3;
+const DEFAULT_OFFLINE_THRESHOLD_MIN = 15;
+const HEARTBEAT_KV_MIN_INTERVAL_MS = 5 * 60 * 1000; // Persist routine heartbeats to KV at most once per 5 min
+const MIN_EFFECTIVE_OFFLINE_THRESHOLD_MIN = 12; // Guard against false offline alerts when old clients send 3 min
 
 /** In-memory fallback store when KV is not bound. */
 const memoryStore = new Map();
@@ -492,8 +494,80 @@ export async function dispatchNotification(notifyCfg, payload) {
  * @param {Object} device
  * @param {number} now
  */
+function effectiveOfflineThresholdMin(device) {
+  const configured = clampInt(device?.offlineThresholdMin, 1, 60, DEFAULT_OFFLINE_THRESHOLD_MIN);
+  return Math.max(MIN_EFFECTIVE_OFFLINE_THRESHOLD_MIN, configured);
+}
+
+function hasMeaningfulHeartbeatChange(existing, next) {
+  if (!existing || !existing.deviceId || !existing.lastHeartbeatAt) return true;
+  if (existing.offlineAlertSent) return true;
+
+  const scalarFields = [
+    'deviceName',
+    'workerOrigin',
+    'courseId',
+    'courseName',
+    'currentChapter',
+    'currentLesson',
+    'completedLessons',
+    'totalLessons',
+    'curChapDone',
+    'curChapLessons',
+    'videoPaused',
+    'autoCourse',
+    'faceAutoClick',
+    'offlineAlertEnabled',
+    'offlineThresholdMin',
+  ];
+  for (const field of scalarFields) {
+    if (existing[field] !== next[field]) return true;
+  }
+
+  const prevDq = existing.dailyQuota || null;
+  const nextDq = next.dailyQuota || null;
+  if (Boolean(prevDq) !== Boolean(nextDq)) return true;
+  if (prevDq && nextDq) {
+    if (
+      prevDq.date !== nextDq.date
+      || prevDq.completed !== nextDq.completed
+      || prevDq.limit !== nextDq.limit
+      || prevDq.remaining !== nextDq.remaining
+      || prevDq.reached !== nextDq.reached
+      || prevDq.autoStop !== nextDq.autoStop
+    ) {
+      return true;
+    }
+  }
+
+  const prevLim = existing.limitSnapshot || null;
+  const nextLim = next.limitSnapshot || null;
+  if (Boolean(prevLim) !== Boolean(nextLim)) return true;
+  if (prevLim && nextLim) {
+    if (
+      prevLim.mode !== nextLim.mode
+      || prevLim.reached !== nextLim.reached
+      || prevLim.label !== nextLim.label
+    ) {
+      return true;
+    }
+  }
+
+  const prevCfg = existing.notifyConfig || {};
+  const nextCfg = next.notifyConfig || {};
+  if (
+    (prevCfg.channel || 'none') !== (nextCfg.channel || 'none')
+    || (prevCfg.url || '') !== (nextCfg.url || '')
+    || (prevCfg.extra || '') !== (nextCfg.extra || '')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function toPublicDeviceView(device, now) {
-  const thresholdMin = clampInt(device.offlineThresholdMin, 1, 60, DEFAULT_OFFLINE_THRESHOLD_MIN);
+  const thresholdMin = effectiveOfflineThresholdMin(device);
   const ageMs = Math.max(0, now - (device.lastHeartbeatAt || 0));
   const online = ageMs <= thresholdMin * 60 * 1000;
 
@@ -596,6 +670,24 @@ async function handleHeartbeat(request, url, env) {
     alerts: Array.isArray(existing.alerts) ? existing.alerts : [],
   };
 
+  const elapsedMs = existing.lastHeartbeatAt ? Math.max(0, now - existing.lastHeartbeatAt) : Infinity;
+  const forcePersist = Boolean(body?.force);
+  const shouldPersist = forcePersist
+    || elapsedMs >= HEARTBEAT_KV_MIN_INTERVAL_MS
+    || hasMeaningfulHeartbeatChange(existing, record);
+
+  if (!shouldPersist) {
+    return jsonResp({
+      ok: true,
+      deviceId,
+      serverTime: now,
+      kvEnabled: Boolean(env?.MONITOR_KV),
+      persisted: false,
+      throttled: true,
+      nextPersistInMs: Math.max(0, HEARTBEAT_KV_MIN_INTERVAL_MS - elapsedMs),
+    });
+  }
+
   await registerDeviceId(env, deviceId);
   await storagePutJson(env, `${KV_DEVICE_PREFIX}${deviceId}`, record);
 
@@ -604,6 +696,8 @@ async function handleHeartbeat(request, url, env) {
     deviceId,
     serverTime: now,
     kvEnabled: Boolean(env?.MONITOR_KV),
+    persisted: true,
+    throttled: false,
   });
 }
 
@@ -853,7 +947,7 @@ export async function checkOfflineDevices(env, now = Date.now()) {
     // Only alert for devices that were actively auto-studying and opted into offline alerts
     if (!rec.autoCourse || !rec.offlineAlertEnabled || rec.offlineAlertSent) continue;
 
-    const thresholdMin = clampInt(rec.offlineThresholdMin, 1, 60, DEFAULT_OFFLINE_THRESHOLD_MIN);
+    const thresholdMin = effectiveOfflineThresholdMin(rec);
     const ageMs = now - (rec.lastHeartbeatAt || 0);
     if (ageMs < thresholdMin * 60 * 1000) continue;
 

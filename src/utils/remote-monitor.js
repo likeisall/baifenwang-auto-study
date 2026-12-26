@@ -467,6 +467,7 @@ export async function sendHeartbeat(force = false, bypassEnabled = false) {
     offlineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
     notifyConfig: getNotifyConfig(),
     recentLogs: recentLogs.slice(-REMOTE_MONITOR_CONFIG.MAX_LOG_LINES),
+    force: Boolean(force),
   };
 
   try {

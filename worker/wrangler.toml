@@ -5,9 +5,9 @@ compatibility_date = "2025-06-25"
 [observability]
 enabled = true
 
-# Every 2 minutes: check for active study tabs that stopped sending heartbeats
+# Every 5 minutes: check for active study tabs that stopped sending heartbeats
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["*/5 * * * *"]
 
 # Persistent status dashboard & Cron offline alerts KV binding
 [[kv_namespaces]]

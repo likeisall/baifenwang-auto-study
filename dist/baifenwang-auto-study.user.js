@@ -412,7 +412,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   // Remote monitoring & push notification defaults and bounds
   const REMOTE_MONITOR_CONFIG = {
     /** Heartbeat upload interval to Cloudflare Worker (ms) */
-    HEARTBEAT_INTERVAL_MS: 60 * 1000,
+    HEARTBEAT_INTERVAL_MS: 5 * 60 * 1000,
     /** Minimum interval between triggered heartbeats (ms) */
     HEARTBEAT_MIN_GAP_MS: 10 * 1000,
     /** Seconds without video currentTime advancing before firing stuck alert */
@@ -424,8 +424,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     MIN_REPORT_INTERVAL_MIN: 0,
     MAX_REPORT_INTERVAL_MIN: 240,
     /** Default Worker offline alert threshold in minutes */
-    DEFAULT_OFFLINE_THRESHOLD_MIN: 3,
-    MIN_OFFLINE_THRESHOLD_MIN: 2,
+    DEFAULT_OFFLINE_THRESHOLD_MIN: 15,
+    MIN_OFFLINE_THRESHOLD_MIN: 12,
     MAX_OFFLINE_THRESHOLD_MIN: 60,
     /** Max recent log lines included in heartbeat payload */
     MAX_LOG_LINES: 20,
@@ -10410,6 +10410,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       offlineThresholdMin: getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN),
       notifyConfig: getNotifyConfig(),
       recentLogs: recentLogs.slice(-20),
+      force: Boolean(force),
     };
 
     try {
@@ -11636,10 +11637,10 @@ https://github.com/nodeca/pako/blob/main/LICENSE
             <div class="bfw-rm-field">
               <label for="bfw-rm-offline-min">离线判定阈值</label>
               <div class="bfw-rm-unit-wrap">
-                <input type="number" class="bfw-rm-input" id="bfw-rm-offline-min" min="2" max="60" step="1" value="3" />
+                <input type="number" class="bfw-rm-input" id="bfw-rm-offline-min" min="12" max="60" step="1" value="15" />
                 <span class="bfw-rm-unit">分钟</span>
               </div>
-              <div class="bfw-rm-field-hint">超过该时间无心跳则发离线告警</div>
+              <div class="bfw-rm-field-hint">超过该时间无心跳则发离线告警（约每 5 分钟同步一次，建议 ≥ 15 分钟）</div>
             </div>
           </div>
         </div>
@@ -11894,7 +11895,8 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       if (document.activeElement !== reportMinEl) reportMinEl.value = String(reportMin);
       syncReportChips(reportMin);
 
-      const offlineMin = Number(getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN)) || 3;
+      const rawOfflineMin = Number(getSetting('remoteOfflineThresholdMin', REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN)) || REMOTE_MONITOR_CONFIG.DEFAULT_OFFLINE_THRESHOLD_MIN;
+      const offlineMin = Math.max(REMOTE_MONITOR_CONFIG.MIN_OFFLINE_THRESHOLD_MIN, Math.min(REMOTE_MONITOR_CONFIG.MAX_OFFLINE_THRESHOLD_MIN, Math.round(rawOfflineMin)));
       if (document.activeElement !== offlineMinEl) offlineMinEl.value = String(offlineMin);
 
       renderModeAndChannel();
