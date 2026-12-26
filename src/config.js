@@ -6,7 +6,7 @@
 
 // Script metadata
 export const SCRIPT_NAME = '百分网自动刷课助手';
-export const SCRIPT_VERSION = '1.6.0';
+export const SCRIPT_VERSION = '1.6.1';
 export const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
 export const GITHUB_URL = `https://github.com/${GITHUB_REPO}`;
 export const GREASYFORK_URL = '';
@@ -126,32 +126,37 @@ export const AUTO_CONFIG = {
   MAX_COMPARE_RETRIES: 5,
   /** Retry interval for compare button polling (ms) */
   COMPARE_RETRY_DELAY_MS: 400,
-  /** Max consecutive retry-button cycles before giving up */
-  RETRY_MAX_ATTEMPTS: 5,
-  /** Base delay for exponential backoff on retry (ms) */
-  RETRY_BASE_DELAY_MS: 2000,
-  /** Maximum backoff delay cap (ms) */
-  RETRY_MAX_DELAY_MS: 30000,
+  /** Max consecutive retry cycles per round before entering long cooldown */
+  RETRY_MAX_ATTEMPTS: 3,
+  /** Max automatic cooldown recovery rounds before pausing for manual intervention */
+  RETRY_MAX_ROUNDS: 4,
+  /** Long cooldown duration (ms) between rounds when a round exhausts retries (3 min) */
+  ROUND_COOLDOWN_MS: 3 * 60 * 1000,
+  /** Immediate long cooldown duration (ms) when a platform rate-limit notice is detected (3 min) */
+  RATE_LIMIT_COOLDOWN_MS: 3 * 60 * 1000,
+  /** Base delay for exponential backoff on retry button (ms) */
+  RETRY_BASE_DELAY_MS: 10000,
+  /** Maximum backoff delay cap for retry button (ms) */
+  RETRY_MAX_DELAY_MS: 35000,
   /** Minimum wait after clicking "开始对比" before handleCompareFailRecovery
    *  may fire.  The server needs time to respond; without this cooldown any
    *  DOM mutation during the server round-trip is misidentified as a failure
    *  because the page still shows both "重新拍照" and "开始对比" buttons.
    *
    *  Fixed per attempt — server response time doesn't change between retries.
-   *  The retry gap (COMPARE_RETRY_GAP_BASE_MS) handles pacing between attempts;
-   *  this only covers the ambiguous "still waiting or already rejected?" window. */
-  COMPARE_COOLDOWN_MS: 8000,
-  /** Base retry gap after a confirmed compare failure, before the retake cycle
-   *  begins (ms).  Grows exponentially: base × 2^(compareAttempts-1), capped by
-   *  COMPARE_RETRY_GAP_MAX_MS.
-   *
-   *  Separate from COMPARE_COOLDOWN_MS — the cooldown waits for the server to
-   *  respond; the gap paces the cycle after failure is confirmed.  Using a
-   *  shorter base with a moderate cap keeps the overall pace brisk even when
-   *  verification fails several times in a row. */
-  COMPARE_RETRY_GAP_BASE_MS: 2000,
-  /** Maximum retry gap cap for exponential backoff (ms). */
-  COMPARE_RETRY_GAP_MAX_MS: 15000,
+   *  COMPARE_RETRY_GAPS_MS handles pacing between attempts; this only covers
+   *  the ambiguous "still waiting or already rejected?" window. */
+  COMPARE_COOLDOWN_MS: 10000,
+  /** Extra wait (ms) when the compare button is still disabled/loading */
+  LOADING_WAIT_EXTENSION_MS: 4000,
+  /** Max total wait (ms) while compare button remains busy/loading before treating as failed */
+  LOADING_MAX_WAIT_MS: 30000,
+  /** Explicit per-attempt pacing gaps (ms) within one round: 10s → 20s → 35s */
+  COMPARE_RETRY_GAPS_MS: [10000, 20000, 35000],
+  /** Base retry gap fallback (ms) */
+  COMPARE_RETRY_GAP_BASE_MS: 10000,
+  /** Maximum retry gap cap (ms) */
+  COMPARE_RETRY_GAP_MAX_MS: 35000,
   /** Delay after clicking retry button before camera-open click (ms).
    *  Used by onRetry() as a bridge between retry and the normal pipeline. */
   RETRY_CAMERA_DELAY_MS: 800,

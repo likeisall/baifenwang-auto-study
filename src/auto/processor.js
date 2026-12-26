@@ -30,7 +30,7 @@ import { AUTO_CONFIG, jitterMs, jitterMsFloor } from '../config.js';
 import { isFaceAutoActive, getSetting, onChange } from '../settings.js';
 import { info, debug, warn } from '../utils/logger.js';
 import { appendLog, setStatus } from '../ui/builder.js';
-import { recordLastPickResult, resetNoRepeatState } from '../pool/image-pool.js';
+import { recordLastPickResult, resetNoRepeatState, resetModalPickState } from '../pool/image-pool.js';
 import { registerBodyMutationHandler } from '../utils/dom-observer.js';
 import { notifyFaceFailure } from '../utils/remote-monitor.js';
 
@@ -38,18 +38,27 @@ let observerUnsubscribe = null;
 let retryAttempt = 0;
 let retryExhausted = false;
 let retryBackoffTimer = null;
+let roundCooldownTimer = null;
 let debounceTimer = null;
 let compareRetries = 0;
 /** In-memory suspension while stopped by study limit (preserves faceAutoClick setting) */
 let limitSuspended = false;
 
 /**
- * Consecutive compare-fail counter for the retake→compare loop.
- * Incremented each time a fresh "重新拍照" → "开始对比" cycle is triggered
- * from the comparing state.  Resets when the modal closes (success) or
- * when the processor is stopped/reset.
+ * Consecutive compare-fail counter for the current retry round.
+ * Incremented each time a retry cycle is scheduled from the comparing state.
+ * Resets when entering a new cooldown round, when the modal closes (success),
+ * or when the processor is stopped/reset.
  */
 let compareAttempts = 0;
+
+/**
+ * Current cooldown recovery round (1-based, up to AUTO_CONFIG.RETRY_MAX_ROUNDS).
+ * When a round exhausts its attempts or hits a platform rate-limit notice,
+ * the processor rests for ROUND_COOLDOWN_MS and then automatically starts
+ * the next round instead of permanently parking.
+ */
+let compareRound = 1;
 
 /**
  * Timestamp (Date.now()) of the most recent state transition.
@@ -61,15 +70,22 @@ let _stateEnteredAt = 0;
 
 /**
  * Maximum time (ms) a non-idle sequence state may persist before the
- * watchdog forces a reset.  Catches edge cases where the DOM stops
- * updating (slow server, frozen page) and the MutationObserver stays
- * silent — the state machine would otherwise be stuck forever.
- *
- * Must exceed COMPARE_COOLDOWN_MS + COMPARE_RETRY_GAP_MAX_MS + pipeline
- * delays (~35s worst case) so the cooldown and retry-gap mechanisms get
- * a fair chance before the watchdog intervenes.
+ * watchdog forces a reset.  Must exceed COMPARE_COOLDOWN_MS +
+ * COMPARE_RETRY_GAP_MAX_MS * 1.25 + pipeline delays (~60s worst case)
+ * so legitimate retry gaps and server waits are never cut short.
  */
-const WATCHDOG_TIMEOUT_MS = 40000;
+const WATCHDOG_TIMEOUT_MS = 70000;
+
+/**
+ * Regex matching platform rate-limit / throttle notices displayed in
+ * Ant Design toast/message/notification or inside the face modal.
+ */
+const RATE_LIMIT_TEXT_RE = /频繁|稍后再试|稍后重试|操作过快|次数过多|次数超限|达到上限|超过上限|请等待|冷却|too\s*many|rate\s*limit/i;
+
+/**
+ * Regex matching button labels that indicate a comparison is still in flight.
+ */
+const BUSY_BUTTON_TEXT_RE = /对比中|验证中|识别中|处理中|加载中|提交中|loading/i;
 
 /**
  * Sentinel that prevents duplicate post-cooldown re-check timers.
@@ -99,22 +115,16 @@ let _compareCooldownMs = AUTO_CONFIG.COMPARE_COOLDOWN_MS;
 
 /**
  * Current auto-click sequence state.
- * @type {'idle' | 'waiting_modal' | 'camera_opening' | 'photo_taking' | 'photo_taken' | 'comparing'}
+ * @type {'idle' | 'waiting_modal' | 'camera_opening' | 'photo_taking' | 'photo_taken' | 'comparing' | 'cooldown' | 'exhausted'}
  */
 let sequenceState = 'idle';
 
 /**
- * Whether a verification attempt is in flight — any state past the initial
- * modal detection where an image from the pool is being used for verification.
- *
- * Set implicitly by the state machine; read when the modal disappears to
- * decide whether to record a success for the last picked image.
- *
- * True for: camera_opening, photo_taking, photo_taken, comparing.
- * False for: idle, waiting_modal.
+ * Whether a verification attempt is in flight — read when the modal disappears
+ * to decide whether to record a success for the last picked image.
  */
 function isVerificationInFlight() {
-  return sequenceState === 'comparing' && compareAttempts < AUTO_CONFIG.RETRY_MAX_ATTEMPTS;
+  return sequenceState === 'comparing';
 }
 
 /**
@@ -140,11 +150,13 @@ function transitionState(newState) {
  *
  * @param {number} elapsed - ms already elapsed since compare was submitted
  */
-function scheduleCooldownRecheck(elapsed) {
+function scheduleCooldownRecheck(elapsed, customDelayMs = null) {
   if (_cooldownRecheckScheduled) return;
   _cooldownRecheckScheduled = true;
 
-  const remaining = _compareCooldownMs - elapsed + 150;
+  const remaining = customDelayMs != null
+    ? Math.max(200, customDelayMs)
+    : Math.max(200, _compareCooldownMs - elapsed + 150);
   debug(`Scheduling cooldown re-check in ${remaining}ms`);
   const timer = setTimeout(() => {
     _cooldownRecheckScheduled = false;
@@ -262,11 +274,67 @@ function clearSequence() {
     clearTimeout(retryBackoffTimer);
     retryBackoffTimer = 0;
   }
+  if (roundCooldownTimer) {
+    clearTimeout(roundCooldownTimer);
+    roundCooldownTimer = 0;
+  }
   transitionState('idle');
   compareRetries = 0;
   _lastCompareSubmittedAt = 0;
   _compareCooldownMs = AUTO_CONFIG.COMPARE_COOLDOWN_MS;
   _cooldownRecheckScheduled = false;
+}
+
+/**
+ * Check whether a button element currently indicates an in-flight request
+ * (disabled, aria-disabled, loading class, or busy text).
+ * @param {Element|null} btn
+ * @returns {boolean}
+ */
+function isButtonBusy(btn) {
+  if (!btn) return false;
+  if (btn.disabled) return true;
+  if (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') return true;
+  const cls = String(btn.className || '');
+  if (/\b(ant-btn-loading|is-loading|loading|disabled)\b/i.test(cls)) return true;
+  if (btn.querySelector && btn.querySelector('.ant-btn-loading-icon, .anticon-loading, .ant-spin')) return true;
+  const text = (btn.textContent || '').trim();
+  return BUSY_BUTTON_TEXT_RE.test(text);
+}
+
+/**
+ * Scan Ant Design toast/message/notification banners and modal error hints
+ * for platform rate-limit / throttle text.
+ * @param {HTMLElement|null} modal
+ * @returns {string|null} matched notice snippet, or null
+ */
+function detectRateLimitNotice(modal) {
+  const selectors = [
+    '.ant-message-notice',
+    '.ant-notification-notice',
+    '.ant-alert',
+    '.face_tip',
+    '.face_error',
+    '.error_tip',
+  ];
+  for (const sel of selectors) {
+    const nodes = document.querySelectorAll(sel);
+    for (const el of nodes) {
+      if (el.closest && el.closest('.bfw-panel')) continue;
+      const text = (el.textContent || '').trim();
+      if (text && RATE_LIMIT_TEXT_RE.test(text)) {
+        return text.slice(0, 80);
+      }
+    }
+  }
+  if (modal) {
+    const modalText = (modal.textContent || '').trim();
+    if (modalText && RATE_LIMIT_TEXT_RE.test(modalText)) {
+      const m = modalText.match(RATE_LIMIT_TEXT_RE);
+      return m ? m[0] : '操作过于频繁';
+    }
+  }
+  return null;
 }
 
 /**
@@ -315,20 +383,101 @@ function getBackoffDelay() {
  * @returns {number} milliseconds
  */
 function getCompareRetryGapMs() {
-  const gap = AUTO_CONFIG.COMPARE_RETRY_GAP_BASE_MS * Math.pow(2, compareAttempts - 1);
-  return jitterMsFloor(Math.min(gap, AUTO_CONFIG.COMPARE_RETRY_GAP_MAX_MS), 0.25);
+  const gaps = AUTO_CONFIG.COMPARE_RETRY_GAPS_MS;
+  let gap;
+  if (Array.isArray(gaps) && gaps.length > 0) {
+    const idx = Math.min(Math.max(0, compareAttempts - 1), gaps.length - 1);
+    gap = gaps[idx];
+  } else {
+    gap = Math.min(
+      AUTO_CONFIG.COMPARE_RETRY_GAP_BASE_MS * Math.pow(2, compareAttempts - 1),
+      AUTO_CONFIG.COMPARE_RETRY_GAP_MAX_MS,
+    );
+  }
+  return jitterMsFloor(gap, 0.25);
 }
 
 /**
- * Handle retry exhaustion — give up and stop the auto-processor.
+ * Enter a long cooldown between retry rounds, or park in terminal 'exhausted'
+ * state once all rounds have been used up.
+ *
+ * Always clears all pending timers first so no stale retake/photo click can
+ * fire after entering cooldown or exhaustion.
+ *
+ * @param {string} reason - Human-readable reason for logging/notifications
+ * @param {number} [customCooldownMs] - Optional override for cooldown duration
+ */
+function enterRoundCooldown(reason, customCooldownMs) {
+  const maxRounds = AUTO_CONFIG.RETRY_MAX_ROUNDS || 4;
+  // Clear all pending sequence/backoff/cooldown timers to prevent zombie clicks
+  clearSequence();
+
+  if (compareRound >= maxRounds) {
+    retryExhausted = true;
+    transitionState('exhausted');
+    warn(`All ${maxRounds} verification rounds exhausted (${reason}). Pausing for manual action.`);
+    appendLog(`连续 ${maxRounds} 轮人脸验证均未通过（${reason}），已暂停 — 请手动操作`);
+    setStatus(false, `已暂停 — 连续 ${maxRounds} 轮验证未通过`);
+    notifyFaceFailure(`人脸验证已自动冷却重试 ${maxRounds} 轮仍未通过（${reason}），已暂停，请手动操作`);
+    return;
+  }
+
+  const nextRound = compareRound + 1;
+  const baseMs = customCooldownMs || AUTO_CONFIG.ROUND_COOLDOWN_MS || (3 * 60 * 1000);
+  const waitMs = jitterMsFloor(baseMs, 0.15);
+  const waitMinStr = (waitMs / 60000).toFixed(1);
+
+  transitionState('cooldown');
+  info(`Round ${compareRound}/${maxRounds} ended (${reason}) — cooling down ${waitMinStr} min before round ${nextRound}`);
+  appendLog(`本轮未通过（${reason}），冷却 ${waitMinStr} 分钟后自动开始第 ${nextRound}/${maxRounds} 轮重试`);
+  setStatus(true, `冷却中 — ${waitMinStr} 分钟后自动重试 (${nextRound}/${maxRounds})`);
+
+  roundCooldownTimer = setTimeout(() => {
+    roundCooldownTimer = 0;
+    if (!isFaceAutoActive() || limitSuspended) return;
+
+    const curModal = document.querySelector(FACE_UI_SELECTORS.MODAL);
+    if (!curModal) {
+      // Modal already closed (e.g. user handled it manually during cooldown)
+      compareRound = 1;
+      compareAttempts = 0;
+      retryAttempt = 0;
+      retryExhausted = false;
+      resetModalPickState();
+      transitionState('idle');
+      return;
+    }
+
+    compareRound = nextRound;
+    compareAttempts = 0;
+    retryAttempt = 0;
+    retryExhausted = false;
+    info(`Cooldown finished — starting verification round ${compareRound}/${maxRounds}`);
+    appendLog(`冷却结束，开始第 ${compareRound}/${maxRounds} 轮人脸验证`);
+    setStatus(true, `运行中 — 第 ${compareRound}/${maxRounds} 轮人脸验证`);
+    clearSequence();
+
+    // If the modal is sitting on retake+compare from the previous failed round,
+    // click "重新拍照" first to pick a fresh image instead of resubmitting the same frame.
+    const retakeBtn = findButton(FACE_UI_SELECTORS.PHOTO_BTN, BTN_TEXT.RETAKE, curModal);
+    if (retakeBtn) {
+      transitionState('camera_opening');
+      clickElement(retakeBtn, '重新拍照');
+      const photoTimer = setTimeout(() => clickPhotoButton(), jitterMs(AUTO_CONFIG.CAMERA_OPEN_DELAY_MS, 0.35));
+      sequenceTimers.push(photoTimer);
+      return;
+    }
+
+    checkAndStartSequence();
+  }, waitMs);
+}
+
+/**
+ * Handle retry-button exhaustion — transition to round cooldown instead of
+ * permanently stopping on the first round.
  */
 function exhaustRetries() {
-  retryExhausted = true;
-  warn(`Retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} attempts). Stopping auto-processor.`);
-  appendLog(`自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
-  setStatus(false, '已停止 — 重试次数已达上限');
-  notifyFaceFailure(`人脸验证自动重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，已停止`);
-  stopAutoProcessor();
+  enterRoundCooldown(`重试按钮达本轮上限 ${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次`);
 }
 
 // ---------------------------------------------------------------------------
@@ -454,11 +603,11 @@ function clickPhotoButton() {
 export function clickCompareButton() {
   if (sequenceState !== 'photo_taking' && sequenceState !== 'photo_taken') return;
 
-  // Refuse to submit another comparison when the retry limit is exhausted.
-  // This guard catches callers outside the normal checkAndStartSequence flow
-  // (e.g. clickCameraButton → clickCompareButton bypass, or the autoCompare
-  // toggle listener) that could otherwise trigger a compare after exhaustion.
-  if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) return;
+  // Refuse to submit when parked in cooldown/exhausted or beyond the round cap.
+  // Note: compareAttempts === RETRY_MAX_ATTEMPTS is ALLOWED here because the
+  // N-th retry increments compareAttempts before retaking and must still submit
+  // its comparison once the new photo is taken.
+  if (compareAttempts > AUTO_CONFIG.RETRY_MAX_ATTEMPTS) return;
 
   const modal = document.querySelector(FACE_UI_SELECTORS.MODAL);
   const rootNode = modal || document;
@@ -574,20 +723,19 @@ function clickRetryButton() {
  * @returns {boolean} true if recovery was attempted
  */
 function handleCompareFailRecovery(modal) {
-  // Enforce max consecutive compare retries
-  if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
-    warn(`Compare retry limit reached (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}). Stopping.`);
-    appendLog(`对比重试次数已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
-    setStatus(false, '已停止 — 对比重试次数已达上限');
-    notifyFaceFailure(`人脸对比重试已达上限 (${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次)，请手动操作`);
-    transitionState('photo_taken'); // terminal state — blocks Watchdog and new sequences
-    return true; // modal is present; caller should not start a new sequence
-  }
-
   const elapsed = Date.now() - _lastCompareSubmittedAt;
   const cooldownActive = _lastCompareSubmittedAt > 0 && elapsed < _compareCooldownMs;
   if (cooldownActive) {
     debug(`Compare cooldown active (${elapsed}ms / ${_compareCooldownMs}ms)`);
+  }
+
+  // Detect explicit platform rate-limit / throttle notices immediately —
+  // stop hammering and enter long cooldown so the server window resets.
+  const rateLimitNotice = detectRateLimitNotice(modal);
+  if (rateLimitNotice && elapsed >= 1500) {
+    recordLastPickResult(false);
+    enterRoundCooldown(`平台提示「${rateLimitNotice}」`, AUTO_CONFIG.RATE_LIMIT_COOLDOWN_MS);
+    return true;
   }
 
   const allBtnAgain = modal.querySelectorAll(FACE_UI_SELECTORS.PHOTO_BTN);
@@ -596,6 +744,15 @@ function handleCompareFailRecovery(modal) {
     if (btnTextMatches(btn, BTN_TEXT.RETAKE)) { retakeBtn = btn; break; }
   }
   const compareBtn = findButton(FACE_UI_SELECTORS.COMPARE_BTN, BTN_TEXT.COMPARE, modal);
+
+  // If the compare button explicitly shows a loading/disabled state and we
+  // haven't exceeded LOADING_MAX_WAIT_MS, keep waiting for the server response.
+  const maxLoadingWait = AUTO_CONFIG.LOADING_MAX_WAIT_MS || 30000;
+  if (compareBtn && isButtonBusy(compareBtn) && elapsed < maxLoadingWait) {
+    debug(`Compare button still busy/loading (${elapsed}ms / ${maxLoadingWait}ms) — extending wait`);
+    scheduleCooldownRecheck(elapsed, AUTO_CONFIG.LOADING_WAIT_EXTENSION_MS || 4000);
+    return false;
+  }
 
   // ── Path 1: both "重新拍照" and "开始对比" visible ─────────────────
   // Ambiguous state — same DOM during server wait and after rejection.
@@ -606,25 +763,31 @@ function handleCompareFailRecovery(modal) {
       return false;
     }
 
-    compareAttempts++;
-    const gapMs = getCompareRetryGapMs();
-    info(`Verification failed — retry ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}: waiting ${(gapMs / 1000).toFixed(1)}s before retake`);
-    appendLog(`验证未通过，${(gapMs / 1000).toFixed(1)}秒后自动重试第 ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次`);
-
     // Record failure for the last picked image
     recordLastPickResult(false);
 
-    // Clear pending timers (don't touch compareAttempts)
+    // Current round exhausted? Enter long cooldown (or final pause on last round)
+    if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
+      enterRoundCooldown(`第 ${compareRound} 轮 ${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次重试未通过`);
+      return true;
+    }
+
+    compareAttempts++;
+    const gapMs = getCompareRetryGapMs();
+    info(`Verification failed — round ${compareRound}/${AUTO_CONFIG.RETRY_MAX_ROUNDS}, retry ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}: waiting ${(gapMs / 1000).toFixed(1)}s before retake`);
+    appendLog(`验证未通过，${(gapMs / 1000).toFixed(1)}秒后自动重试（第 ${compareRound} 轮 ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}）`);
+
+    // Clear pending timers (don't touch compareAttempts / compareRound)
     sequenceTimers.forEach(clearTimeout);
     sequenceTimers = [];
     compareRetries = 0;
 
     // Transition now so handleCompareFailRecovery doesn't re-enter while
-    // the gap timer runs.  state=camera_opening is semantically correct:
-    // once the gap expires we'll click retake, which re-opens the camera.
+    // the gap timer runs.
     transitionState('camera_opening');
 
     const gapTimer = setTimeout(() => {
+      if (sequenceState !== 'camera_opening') return;
       const curModal = document.querySelector(FACE_UI_SELECTORS.MODAL);
       if (!curModal) return;
       const retake = findButton(FACE_UI_SELECTORS.PHOTO_BTN, BTN_TEXT.RETAKE, curModal);
@@ -647,18 +810,23 @@ function handleCompareFailRecovery(modal) {
       return false;
     }
 
+    recordLastPickResult(false);
+
+    if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
+      enterRoundCooldown(`第 ${compareRound} 轮 ${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次重试未通过`);
+      return true;
+    }
+
     compareAttempts++;
     const gapMs = getCompareRetryGapMs();
-    info(`Verification failed — retry ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}: waiting ${(gapMs / 1000).toFixed(1)}s before direct compare`);
-    appendLog(`验证未通过，${(gapMs / 1000).toFixed(1)}秒后直接对比重试第 ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次`);
-
-    // Record failure for the last picked image
-    recordLastPickResult(false);
+    info(`Verification failed — round ${compareRound}/${AUTO_CONFIG.RETRY_MAX_ROUNDS}, retry ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}: waiting ${(gapMs / 1000).toFixed(1)}s before direct compare`);
+    appendLog(`验证未通过，${(gapMs / 1000).toFixed(1)}秒后直接对比重试（第 ${compareRound} 轮 ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}）`);
 
     // Transition now to prevent re-entry while the gap timer runs
     transitionState('photo_taking');
 
     const gapTimer = setTimeout(() => {
+      if (sequenceState !== 'photo_taking') return;
       clickCompareButton();
     }, gapMs);
     sequenceTimers.push(gapTimer);
@@ -666,24 +834,32 @@ function handleCompareFailRecovery(modal) {
   }
 
   // ── Path 3: modal fully reset to initial "开启摄像头" state ─────────
-  // No cooldown guard here.  The modal can only transition to this state
-  // AFTER the server has responded with a rejection — the DOM went from
-  // "retake + compare" (pending) → "camera" (rejected).  There is no
-  // ambiguity, so we act immediately.
+  // Server already responded with a rejection; respect pacing gap to avoid rapid-fire retries.
   const cameraBtn = findButton(FACE_UI_SELECTORS.CAMERA_BTN, BTN_TEXT.CAMERA, modal);
   if (cameraBtn) {
-    compareAttempts++;
-    info(`Verification failed — retry ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}: modal reset to initial state`);
-    appendLog(`验证未通过，自动重试第 ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次（重新开始）`);
-
-    // Record failure for the last picked image
     recordLastPickResult(false);
 
-    // Reset state so checkAndStartSequence can start a fresh sequence
-    clearSequence();
-    // Keep compareAttempts — it tracks consecutive failures within the same
-    // modal session and is only reset when the modal closes or processor stops.
-    return false; // Let checkAndStartSequence fall through to startModalSequence
+    if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
+      enterRoundCooldown(`第 ${compareRound} 轮 ${AUTO_CONFIG.RETRY_MAX_ATTEMPTS} 次重试未通过`);
+      return true;
+    }
+
+    compareAttempts++;
+    const gapMs = getCompareRetryGapMs();
+    info(`Verification failed — round ${compareRound}/${AUTO_CONFIG.RETRY_MAX_ROUNDS}, retry ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}: modal reset, waiting ${(gapMs / 1000).toFixed(1)}s`);
+    appendLog(`验证未通过，${(gapMs / 1000).toFixed(1)}秒后重新开始（第 ${compareRound} 轮 ${compareAttempts}/${AUTO_CONFIG.RETRY_MAX_ATTEMPTS}）`);
+
+    sequenceTimers.forEach(clearTimeout);
+    sequenceTimers = [];
+    compareRetries = 0;
+    transitionState('waiting_modal');
+
+    const gapTimer = setTimeout(() => {
+      if (sequenceState !== 'waiting_modal') return;
+      clickCameraButton();
+    }, gapMs);
+    sequenceTimers.push(gapTimer);
+    return true;
   }
 
   // Neither button visible yet — fall through
@@ -740,10 +916,14 @@ function checkAndStartSequence() {
       info(`Face modal closed during "${sequenceState}" → verification SUCCESS`);
       recordLastPickResult(true);
     }
-    if (sequenceState !== 'idle') {
+    if (sequenceState !== 'idle' || compareAttempts > 0 || compareRound > 1) {
       debug('Face modal disappeared, resetting auto-processor state');
       clearSequence();
       compareAttempts = 0;
+      compareRound = 1;
+      retryAttempt = 0;
+      retryExhausted = false;
+      resetModalPickState();
     }
     return false;
   }
@@ -755,52 +935,26 @@ function checkAndStartSequence() {
     debug(`  Button: classes="${btn.className}" text="${(btn.textContent || '').trim().substring(0, 30)}"`);
   }
 
-  // ── Early-exit: compare attempts exhausted ──────────────────────────
-  // If we've already tried the maximum number of comparison cycles and
-  // the modal is still present, park in a terminal state.  This prevents
-  // the Watchdog → startModalSequence → clickCompare → exhaustion → repeat
-  // infinite loop that otherwise occurs when the server is slow to respond
-  // and the state machine exhausts its compare retries before the server
-  // returns a result.
-  if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
-    if (sequenceState !== 'photo_taken') {
-      warn('Check: compare retry limit exhausted — parking in terminal state');
-      transitionState('photo_taken');
-      appendLog('对比重试已达上限，已暂停 — 请手动操作');
-      setStatus(false, '已暂停 — 对比重试已达上限');
-      notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
-    }
+  // ── Early-exit: parked in round cooldown or terminal exhaustion ─────
+  // Never kill an active final-attempt retry while it is still running in
+  // 'camera_opening' / 'photo_taking' / 'comparing'; only block re-entry once
+  // we have explicitly transitioned to 'cooldown' or 'exhausted'.
+  if (sequenceState === 'cooldown' || sequenceState === 'exhausted') {
     return true;
   }
 
   // ── Watchdog: detect stuck sequence states ──────────────────────────
-  // If the state machine has been parked in the same non-idle state for
-  // longer than WATCHDOG_TIMEOUT_MS, something went wrong (e.g. the DOM
-  // never updated and the MutationObserver stayed silent).  Force a reset
-  // so the processor can re-scan and recover.
-  //
-  // photo_taken is excluded — it means autoCompare is OFF and the user
-  // intentionally wants manual confirmation; the pause is expected.
+  // Exclude 'idle', 'photo_taken' (manual confirm), 'cooldown', and 'exhausted'.
   if (sequenceState !== 'idle' && sequenceState !== 'photo_taken'
       && _stateEnteredAt > 0
       && (Date.now() - _stateEnteredAt) > WATCHDOG_TIMEOUT_MS) {
     warn(`Watchdog: state "${sequenceState}" stuck for ${Date.now() - _stateEnteredAt}ms — forcing reset`);
     appendLog('自动操作卡住超时，正在重置');
-    clearSequence();
-    // Guard: if compare attempts are already exhausted, parking in photo_taken
-    // prevents the Watchdog from triggering new sequences — which would just
-    // be blocked again, creating an infinite restart loop.
     if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
-      warn('Compare retry limit exhausted — parking in terminal state');
-      transitionState('photo_taken');
-      appendLog('对比重试已达上限，已暂停 — 请手动操作');
-      setStatus(false, '已暂停 — 对比重试已达上限');
-      notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
+      enterRoundCooldown('操作超时且本轮重试已用尽');
       return true;
     }
-    // Keep compareAttempts — watchdog fires on transient stalls, not
-    // verification failures.  Resetting the counter would allow infinite
-    // retry loops when the page is consistently slow.
+    clearSequence();
     // Fall through to start a fresh sequence below
   }
 
@@ -829,19 +983,6 @@ function checkAndStartSequence() {
   //    listener or modal-close should move us out of this state.
   if (sequenceState !== 'idle') return true;
 
-  // 3b. Secondary exhaustion guard — catches the rare case where
-  //     handleCompareFailRecovery Path 3 increments compareAttempts to the
-  //     limit and returns false (letting us fall through to here), or where
-  //     the Watchdog resets state to idle while compareAttempts is exhausted.
-  if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
-    warn('Start-sequence blocked: compare retries exhausted');
-    transitionState('photo_taken');
-    appendLog('对比重试已达上限，已暂停 — 请手动操作');
-    setStatus(false, '已暂停 — 对比重试已达上限');
-    notifyFaceFailure('人脸对比重试已达上限，已暂停，请手动操作');
-    return true;
-  }
-
   // 4. Start a fresh sequence (only from idle)
   startModalSequence(modal);
   return true;
@@ -866,11 +1007,13 @@ function onRetry() {
   info('Manual retry received — scanning for face UI elements');
   appendLog('已触发手动重试');
 
-  // Reset sequence state so we can re-enter the flow
+  // Reset sequence state, round counters, and per-modal failure exclusions
   clearSequence();
-  // Reset the comparison counter — the user explicitly requested a retry,
-  // so their intent is clear and we should allow another full cycle.
   compareAttempts = 0;
+  compareRound = 1;
+  retryAttempt = 0;
+  retryExhausted = false;
+  resetModalPickState();
 
   const modal = document.querySelector(FACE_UI_SELECTORS.MODAL);
   const rootNode = modal || document;
@@ -995,6 +1138,8 @@ export function stopAutoProcessor() {
   retryAttempt = 0;
   retryExhausted = false;
   compareAttempts = 0;
+  compareRound = 1;
+  resetModalPickState();
   setStatus(false, '已停止');
   appendLog('自动处理器已停止');
   info('Auto-processor stopped');
@@ -1014,6 +1159,7 @@ export function resetAutoSequence() {
   retryAttempt = 0;
   retryExhausted = false;
   compareAttempts = 0;
+  compareRound = 1;
   resetNoRepeatState();
   debug('Auto-processor: sequence reset for camera toggle');
 }
@@ -1078,12 +1224,6 @@ onChange('faceAutoClick', () => {
 // When autoCompare is toggled ON while paused at photo_taken, resume the flow
 onChange('autoCompare', (val) => {
   if (val && sequenceState === 'photo_taken') {
-    // Respect exhaustion: photo_taken is also used as the terminal state
-    // for exhausted compare retries — don't resume in that case.
-    if (compareAttempts >= AUTO_CONFIG.RETRY_MAX_ATTEMPTS) {
-      warn('autoCompare toggled ON but compare retries exhausted — ignored');
-      return;
-    }
     info('autoCompare toggled ON — resuming comparison');
     appendLog('自动对比已开启 — 继续执行对比');
     setStatus(true, '运行中 — 正在处理人脸验证');

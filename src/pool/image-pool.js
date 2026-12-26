@@ -148,8 +148,8 @@ function getMutationCanvas() {
  * @param {string} sourceDataUrl - the stored clean image
  * @returns {Promise<string>} mutated JPEG data URI
  */
-function mutateImage(sourceDataUrl) {
-  return mutateImageWithMeta(sourceDataUrl).then((r) => r.dataUrl);
+function mutateImage(sourceDataUrl, options = {}) {
+  return mutateImageWithMeta(sourceDataUrl, options).then((r) => r.dataUrl);
 }
 
 /**
@@ -157,9 +157,11 @@ function mutateImage(sourceDataUrl) {
  * about which mutations were applied.
  *
  * @param {string} sourceDataUrl - the stored clean image
+ * @param {{ gentle?: boolean }} [options={}] - gentle mode uses mild brightness/contrast & high JPEG quality
  * @returns {Promise<{dataUrl: string, mutations: Array<{type: string, label: string, value: string}>}>}
  */
-export function mutateImageWithMeta(sourceDataUrl) {
+export function mutateImageWithMeta(sourceDataUrl, options = {}) {
+  const gentle = Boolean(options?.gentle);
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onerror = () => reject(new Error('Mutation: failed to load source image'));
@@ -181,12 +183,17 @@ export function mutateImageWithMeta(sourceDataUrl) {
         /** @type {Array<{type: string, label: string, value: string}>} */
         const mutations = [];
 
-        if (Math.random() < cfg.MUTATION_CHANCE_BRIGHTNESS) active.push('brightness');
-        if (Math.random() < cfg.MUTATION_CHANCE_CONTRAST)   active.push('contrast');
-        if (Math.random() < cfg.MUTATION_CHANCE_SATURATION) active.push('saturation');
-        if (Math.random() < cfg.MUTATION_CHANCE_HUE)        active.push('hue');
-        // Shuffle so the same <filter> string doesn't repeat often
-        shuffle(active);
+        if (gentle) {
+          active.push('brightness');
+          if (Math.random() < 0.5) active.push('contrast');
+        } else {
+          if (Math.random() < cfg.MUTATION_CHANCE_BRIGHTNESS) active.push('brightness');
+          if (Math.random() < cfg.MUTATION_CHANCE_CONTRAST)   active.push('contrast');
+          if (Math.random() < cfg.MUTATION_CHANCE_SATURATION) active.push('saturation');
+          if (Math.random() < cfg.MUTATION_CHANCE_HUE)        active.push('hue');
+          // Shuffle so the same <filter> string doesn't repeat often
+          shuffle(active);
+        }
 
         // ---- Build CSS filter ----
         /** @type {string[]} */
@@ -194,13 +201,15 @@ export function mutateImageWithMeta(sourceDataUrl) {
         for (const m of active) {
           switch (m) {
             case 'brightness': {
-              const v = lerp(cfg.MUTATION_BRIGHTNESS_RANGE, Math.random()).toFixed(2);
+              const range = gentle ? cfg.GENTLE_MUTATION_BRIGHTNESS_RANGE : cfg.MUTATION_BRIGHTNESS_RANGE;
+              const v = lerp(range, Math.random()).toFixed(2);
               filters.push(`brightness(${v})`);
               mutations.push({ type: 'brightness', label: '亮度', value: `×${v}` });
               break;
             }
             case 'contrast': {
-              const v = lerp(cfg.MUTATION_CONTRAST_RANGE, Math.random()).toFixed(2);
+              const range = gentle ? cfg.GENTLE_MUTATION_CONTRAST_RANGE : cfg.MUTATION_CONTRAST_RANGE;
+              const v = lerp(range, Math.random()).toFixed(2);
               filters.push(`contrast(${v})`);
               mutations.push({ type: 'contrast', label: '对比度', value: `×${v}` });
               break;
@@ -223,14 +232,14 @@ export function mutateImageWithMeta(sourceDataUrl) {
           ctx.filter = filters.join(' ');
         }
 
-        // ---- Build transform ----
-        const flip = Math.random() < cfg.MUTATION_CHANCE_FLIP ? -1 : 1;
-        const jitter = Math.random() < cfg.MUTATION_CHANCE_SCALE_JITTER;
+        // ---- Build transform (disabled in gentle mode to preserve facial geometry) ----
+        const flip = (!gentle && Math.random() < cfg.MUTATION_CHANCE_FLIP) ? -1 : 1;
+        const jitter = !gentle && Math.random() < cfg.MUTATION_CHANCE_SCALE_JITTER;
         const scaleX = jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1;
         const sx = flip * scaleX;
         const sy = jitter ? lerp(cfg.MUTATION_SCALE_RANGE, Math.random()) : 1;
 
-        const doRotate = Math.random() < cfg.MUTATION_CHANCE_ROTATE;
+        const doRotate = !gentle && Math.random() < cfg.MUTATION_CHANCE_ROTATE;
         const angleDeg = doRotate ? lerp(cfg.MUTATION_ROTATE_RANGE, Math.random()) : 0;
         const angleRad = angleDeg * Math.PI / 180;
 
@@ -255,7 +264,8 @@ export function mutateImageWithMeta(sourceDataUrl) {
         }
 
         // ---- Export with quality jitter ----
-        const q = lerp(cfg.MUTATION_QUALITY_RANGE, Math.random()).toFixed(3);
+        const qRange = gentle ? cfg.GENTLE_MUTATION_QUALITY_RANGE : cfg.MUTATION_QUALITY_RANGE;
+        const q = lerp(qRange, Math.random()).toFixed(3);
         const dataUrl = canvas.toDataURL('image/jpeg', Number(q));
 
         // ---- Record transform mutations ----
@@ -514,6 +524,22 @@ let _lastSuccessId = null;
  * @type {Set<number>}
  */
 let _sessionSuccessIds = new Set();
+
+/**
+ * Set of image IDs that failed during the CURRENT face verification modal.
+ * Temporarily excluded from retries within the same modal so the script
+ * immediately rotates to a different photo instead of repeating a bad one.
+ * Cleared on verification success or modal reset.
+ * @type {Set<number>}
+ */
+let _modalFailedIds = new Set();
+
+/**
+ * Consecutive failure count within the current face verification modal.
+ * When it reaches GENTLE_FALLBACK_FAILURE_THRESHOLD (default 2), pickImage()
+ * unlocks previously-proven faces and downgrades to gentle high-quality mutation.
+ */
+let _modalConsecutiveFailures = 0;
 
 /** Whether init() has completed */
 let _ready = false;
@@ -828,24 +854,54 @@ export async function pickImage() {
     throw err;
   }
 
-  // ── No-repeat exclusion ──────────────────────────────────────────────
-  // Avoid reusing faces that already passed verification this session.
-  // Work with stable entry IDs so mid-loop eviction never invalidates indices.
-  const excludeIds = new Set();
+  // ── Smart candidate selection: avoid recent failures & unlock proven faces on repeated failures ──
+  const gentleThreshold = IMAGE_POOL_CONFIG.GENTLE_FALLBACK_FAILURE_THRESHOLD ?? 2;
+  const gentleMutation = _modalConsecutiveFailures >= gentleThreshold;
+  const unlockProvenFaces = _modalConsecutiveFailures >= gentleThreshold;
+
+  const sessionExcludeIds = new Set();
   if (IMAGE_POOL_CONFIG.NO_REPEAT_ENABLED) {
-    if (_lastSuccessId != null) excludeIds.add(_lastSuccessId);
+    if (_lastSuccessId != null) sessionExcludeIds.add(_lastSuccessId);
     if (IMAGE_POOL_CONFIG.NO_REPEAT_MODE === 'session') {
-      for (const id of _sessionSuccessIds) excludeIds.add(id);
+      for (const id of _sessionSuccessIds) sessionExcludeIds.add(id);
     }
   }
 
-  let eligibleIds = _meta.entries
-    .filter((e) => !excludeIds.has(e.id))
-    .map((e) => e.id);
+  let selectionMode = 'normal';
+  let eligibleIds = [];
 
-  const usingFallback = eligibleIds.length === 0;
-  if (usingFallback) {
-    eligibleIds = _meta.entries.map((e) => e.id);
+  if (!unlockProvenFaces) {
+    // Tier 1: exclude both session-used successes AND images that already failed in this modal
+    eligibleIds = _meta.entries
+      .filter((e) => !sessionExcludeIds.has(e.id) && !_modalFailedIds.has(e.id))
+      .map((e) => e.id);
+  }
+
+  if (eligibleIds.length === 0) {
+    // Tier 2 (or direct when unlockProvenFaces): unlock proven session faces, still avoid images that just failed
+    const notFailed = _meta.entries
+      .filter((e) => !_modalFailedIds.has(e.id))
+      .map((e) => e.id);
+    if (notFailed.length > 0) {
+      // Avoid immediate back-to-back reuse of _lastSuccessId if other non-failed options exist
+      const withoutLastSuccess = notFailed.length > 1 && _lastSuccessId != null
+        ? notFailed.filter((id) => id !== _lastSuccessId)
+        : notFailed;
+      eligibleIds = withoutLastSuccess.length > 0 ? withoutLastSuccess : notFailed;
+      selectionMode = unlockProvenFaces ? 'proven-rescue' : 'session-fallback';
+    }
+  }
+
+  if (eligibleIds.length === 0) {
+    // Tier 3: every image in the pool has been tried and failed once in this modal —
+    // clear modal failure memory and avoid only the immediately previous pick if possible.
+    _modalFailedIds.clear();
+    const allIds = _meta.entries.map((e) => e.id);
+    const withoutLastPicked = allIds.length > 1 && _lastPickedId != null
+      ? allIds.filter((id) => id !== _lastPickedId)
+      : allIds;
+    eligibleIds = withoutLastPicked.length > 0 ? withoutLastPicked : allIds;
+    selectionMode = 'full-reset';
   }
 
   const maxRetries = 3;
@@ -859,11 +915,20 @@ export async function pickImage() {
     if (candidates.length === 0) break;
 
     let entry;
-    if (useWeighted) {
+    if (useWeighted || unlockProvenFaces) {
       const weights = computeWeights();
       const candWeights = candidates.map((e) => {
         const curIdx = _meta.entries.indexOf(e);
-        return curIdx >= 0 ? weights[curIdx] : 1;
+        let w = curIdx >= 0 ? weights[curIdx] : 1;
+        // During rescue after consecutive failures, strongly boost proven high-success images
+        if (unlockProvenFaces) {
+          const st = _stats[e.id];
+          if (st && st.successes > 0) {
+            const rate = st.successes / Math.max(1, st.totalUses);
+            w *= 1.5 + rate * 2.0;
+          }
+        }
+        return w;
       });
       entry = candidates[weightedRandomIndex(candWeights)];
     } else {
@@ -878,16 +943,17 @@ export async function pickImage() {
       // Record usage stats
       _lastPickedId = entry.id;
       const stats = getOrCreateStats(entry.id);
-      const excludedNote = (usingFallback && excludeIds.has(entry.id)) ? ' (fallback — was excluded)' : '';
-      info(`Picked image #${entry.id} "${entry.name}" (tier=${getQualityTier(stats)}, prevUses=${stats.totalUses}${excludedNote})`);
+      const modeTag = selectionMode !== 'normal' ? `, mode=${selectionMode}` : '';
+      const gentleTag = gentleMutation ? ', gentle=true' : '';
+      info(`Picked image #${entry.id} "${entry.name}" (tier=${getQualityTier(stats)}, prevUses=${stats.totalUses}${modeTag}${gentleTag})`);
       stats.totalUses++;
       stats.lastUsedAt = Date.now();
       persistStats(); // fire-and-forget
 
-      // Apply random mutations if enabled
+      // Apply random mutations if enabled (gentle mode on repeated failures)
       if (IMAGE_POOL_CONFIG.MUTATION_ENABLED) {
         try {
-          const mutated = await mutateImage(raw);
+          const mutated = await mutateImage(raw, { gentle: gentleMutation });
           return mutated;
         } catch (e) {
           // Mutation failed — return the clean copy as fallback
@@ -908,6 +974,7 @@ export async function pickImage() {
     delete _stats[entry.id];
     if (_lastSuccessId === entry.id) _lastSuccessId = null;
     _sessionSuccessIds.delete(entry.id);
+    _modalFailedIds.delete(entry.id);
     await persistMeta();
     await persistStats();
   }
@@ -1156,6 +1223,7 @@ export async function removeImage(id) {
   delete _stats[entry.id];
   if (_lastSuccessId === entry.id) _lastSuccessId = null;
   _sessionSuccessIds.delete(entry.id);
+  _modalFailedIds.delete(entry.id);
   await persistMeta();
   await persistStats();
   info(`Removed image "${entry.name}" (id=${id})`);
@@ -1180,6 +1248,8 @@ export async function clearPool() {
   _lastPickedId = null;
   _lastSuccessId = null;
   _sessionSuccessIds.clear();
+  _modalFailedIds.clear();
+  _modalConsecutiveFailures = 0;
   await persistMeta();
   await persistStats();
   info('Image pool cleared');
@@ -1367,15 +1437,20 @@ export function recordImageResult(id, success) {
     // Track for no-repeat exclusion so this face won't be reused immediately
     _lastSuccessId = id;
     _sessionSuccessIds.add(id);
+    // Verification passed — clear per-modal temporary failure avoidance
+    _modalFailedIds.clear();
+    _modalConsecutiveFailures = 0;
   } else {
     stats.failures++;
     stats.lastResult = 'fail';
+    _modalFailedIds.add(id);
+    _modalConsecutiveFailures++;
   }
   // If lastUsedAt is 0 (never picked directly but result recorded), set now
   if (!stats.lastUsedAt) stats.lastUsedAt = Date.now();
   persistStats(); // fire-and-forget
   const tier = getQualityTier(stats);
-  info(`Image ${id} verification: ${success ? '✓ SUCCESS' : '✗ FAIL'}  (totalUses=${stats.totalUses}, success=${stats.successes}/${stats.totalUses}, tier=${tier})`);
+  info(`Image ${id} verification: ${success ? '✓ SUCCESS' : '✗ FAIL'}  (totalUses=${stats.totalUses}, success=${stats.successes}/${stats.totalUses}, tier=${tier}, modalFails=${_modalConsecutiveFailures})`);
 }
 
 /**
@@ -1420,12 +1495,32 @@ export function getAllStats() {
  * set (_lastSuccessId and _sessionSuccessIds).
  */
 export function resetNoRepeatState() {
-  const hadState = _lastSuccessId != null || _sessionSuccessIds.size > 0;
+  const hadState = _lastSuccessId != null || _sessionSuccessIds.size > 0 || _modalFailedIds.size > 0 || _modalConsecutiveFailures > 0;
   _lastSuccessId = null;
   _sessionSuccessIds.clear();
+  _modalFailedIds.clear();
+  _modalConsecutiveFailures = 0;
   if (hadState) {
-    debug('No-repeat state reset — all images are eligible again');
+    debug('No-repeat & modal failure state reset — all images are eligible again');
   }
+}
+
+/**
+ * Reset per-modal temporary failure tracking without clearing session-level
+ * no-repeat history.  Call when a face verification modal closes or when
+ * starting a fresh manual retry.
+ */
+export function resetModalPickState() {
+  _modalFailedIds.clear();
+  _modalConsecutiveFailures = 0;
+}
+
+/**
+ * Return the number of consecutive failures observed in the current modal.
+ * @returns {number}
+ */
+export function getModalConsecutiveFailures() {
+  return _modalConsecutiveFailures;
 }
 
 /**

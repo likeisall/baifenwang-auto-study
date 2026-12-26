@@ -1,6 +1,6 @@
 {
   "name": "baifenwang-auto-study",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "百分网网课自动刷课脚本 — 智能拦截人脸识别验证，自动完成课程学习任务",
   "main": "src/index.js",
   "scripts": {

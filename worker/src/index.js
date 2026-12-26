@@ -27,12 +27,25 @@ import { handleMonitorRequest, checkOfflineDevices, corsHeaders } from './monito
 // Embedded release catalog — update on each release
 // ---------------------------------------------------------------------------
 
-const LATEST_VERSION = '1.6.0';
+const LATEST_VERSION = '1.6.1';
 const GITHUB_REPO = 'likeisall/baifenwang-auto-study';
 const DOWNLOAD_PATH = '/latest.user.js';
 
 /** @type {Record<string, object>} */
 const RELEASES = {
+  '1.6.1': {
+    version: '1.6.1',
+    publishedAt: '2026-12-26T00:00:00Z',
+    downloadUrl: `https://github.com/${GITHUB_REPO}/releases/download/v1.6.1/baifenwang-auto-study.user.js`,
+    changelog: [
+      { type: 'fix', title: '人脸验证防卡死与 4 轮长冷却自愈', description: '修复重试竞态死锁与僵尸点击；改为每轮 3 次（10s→20s→35s）+ 3 分钟长冷却最多 4 轮自动恢复，并识别平台频控提示与按钮加载态' },
+      { type: 'fix', title: '失败图临时避让、好图救场与轻度高画质变异', description: '同弹窗失败图片自动避让，连败 ≥2 次解锁高分好图兜底并降级为轻度高画质变异提升通过率' },
+      { type: 'perf', title: '远程监控 KV 写入节流（5 分钟同步）', description: 'Worker 服务端与客户端同步降频至 5 分钟并支持关键事件穿透，离线阈值默认 15 分钟防误报，彻底告别免费 KV 写爆' },
+    ],
+    source: {
+      releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v1.6.1`,
+    },
+  },
   '1.6.0': {
     version: '1.6.0',
     publishedAt: '2026-12-25T00:00:00Z',

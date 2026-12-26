@@ -55,6 +55,15 @@ export const IMAGE_POOL_CONFIG = {
   /** JPEG quality range for mutated output */
   MUTATION_QUALITY_RANGE:    [0.72, 0.85],
 
+  // ---- Gentle fallback mutation (used after consecutive failures in the same modal) ----
+  /** Consecutive failures before downgrading to gentle high-quality mutation & proven-face fallback */
+  GENTLE_FALLBACK_FAILURE_THRESHOLD: 2,
+  /** Mild brightness/contrast jitter for gentle fallback (no rotation/hue/scale distortion) */
+  GENTLE_MUTATION_BRIGHTNESS_RANGE: [0.96, 1.04],
+  GENTLE_MUTATION_CONTRAST_RANGE:   [0.96, 1.04],
+  /** Higher JPEG quality for gentle fallback to preserve sharp facial features */
+  GENTLE_MUTATION_QUALITY_RANGE:    [0.88, 0.93],
+
   // ---- Quality scoring (weighted random selection) ----
   /**
    * Per-image usage stats are persisted separately (bfw_img_stats) and
